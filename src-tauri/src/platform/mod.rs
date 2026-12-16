@@ -498,7 +498,7 @@ mod tests {
             strings::LOGIN_ITEMS_SETTINGS,
             strings::INSERT_PERMISSION_DENIED,
         ] {
-            assert!(!s.is_empty());
+            assert_ne!(s, "");
             assert!(!s.contains("TODO"), "unfinished platform string: {s}");
         }
     }

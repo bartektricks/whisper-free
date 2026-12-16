@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn empty_input_yields_empty_output() {
-        assert!(resample_mono(&[], 48_000, 16_000).unwrap().is_empty());
+        assert_eq!(resample_mono(&[], 48_000, 16_000).unwrap(), Vec::<f32>::new());
     }
 
     #[test]

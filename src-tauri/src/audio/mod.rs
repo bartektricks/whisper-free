@@ -111,7 +111,7 @@ mod tests {
         ];
         for e in errors {
             let msg = e.user_message();
-            assert!(!msg.is_empty());
+            assert_ne!(msg, "");
             // Raw technical detail must stay in the log, not the UI.
             assert!(!msg.contains("CoreAudio"), "leaked internals: {msg}");
             assert!(!msg.contains("Error::"), "leaked internals: {msg}");

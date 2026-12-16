@@ -341,7 +341,7 @@ mod tests {
     fn an_empty_transcription_is_never_recorded() {
         let mut history = History::default();
         history.record("   \n ", 10);
-        assert!(history.entries.is_empty());
+        assert_eq!(history.entries, Vec::<HistoryEntry>::new());
     }
 
     #[test]
@@ -373,7 +373,7 @@ mod tests {
         let mut history = at(&[(1, 10)]);
         assert!(history.remove(2).is_err());
         assert!(history.remove(1).is_ok());
-        assert!(history.entries.is_empty());
+        assert_eq!(history.entries, Vec::<HistoryEntry>::new());
     }
 
     #[test]

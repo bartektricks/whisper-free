@@ -556,8 +556,7 @@ fn finish(app: &AppHandle, ctx: &AppContext) {
         language: ctx
             .settings
             .lock()
-            .map(|s| s.language.clone())
-            .unwrap_or_default(),
+            .map_or_else(|_| LanguageSelection::default(), |s| s.language.clone()),
     };
 
     // Waits for a piece already being decoded, if there is one: work that
@@ -912,7 +911,7 @@ mod tests {
         ];
         for e in errors {
             let msg = asr_user_message(&e);
-            assert!(!msg.is_empty());
+            assert_ne!(msg, "");
             assert!(!msg.contains("onnx"), "leaked internals: {msg}");
             assert!(!msg.contains("ort::"), "leaked internals: {msg}");
             assert!(!msg.contains('['), "leaked internals: {msg}");

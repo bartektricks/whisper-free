@@ -94,10 +94,10 @@ fn pause_cut(
     let below_speech = db_to_amplitude(-policy.below_speech_db);
 
     let usable = samples.len().min(max_piece);
-    let frames = samples
+    let (frames, _) = samples
         .get(..usable)
         .unwrap_or_default()
-        .chunks_exact(FRAME);
+        .as_chunks::<FRAME>();
 
     // Every frame's level so far, sorted, for a running estimate of how loud
     // this speaker is. Causal on purpose: see the module docs.
@@ -107,7 +107,7 @@ fn pause_cut(
     let mut loud_streak = 0usize;
     let mut candidate: Option<usize> = None;
 
-    for (index, frame) in frames.enumerate() {
+    for (index, frame) in frames.iter().enumerate() {
         let level = rms(frame);
         let threshold =
             speech_level(&levels).map_or(ceiling, |speech| ceiling.min(speech * below_speech));

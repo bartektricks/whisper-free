@@ -415,7 +415,7 @@ mod tests {
             second.finish_stream(stream, &audio),
             Err(AsrError::Transcription(_))
         ));
-        assert!(second.decoded.is_empty());
+        assert_eq!(second.decoded, Vec::<usize>::new());
     }
 
     #[test]
@@ -437,7 +437,7 @@ mod tests {
             r.start_stream(&pinned),
             Err(AsrError::UnsupportedCapability(_))
         ));
-        assert!(r.decoded.is_empty());
+        assert_eq!(r.decoded, Vec::<usize>::new());
     }
 
     #[test]

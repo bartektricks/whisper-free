@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn a_plain_key_wants_no_modifiers_held() {
-        assert!(wanted_modifiers(&keystroke("KeyK")).is_empty());
+        assert_eq!(wanted_modifiers(&keystroke("KeyK")), Vec::<VIRTUAL_KEY>::new());
     }
 
     #[test]

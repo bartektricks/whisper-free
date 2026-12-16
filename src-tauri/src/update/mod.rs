@@ -196,8 +196,7 @@ impl UpdateError {
 pub fn status(ctx: &AppContext) -> UpdateStatus {
     ctx.update
         .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_default()
+        .map_or_else(|_| UpdateStatus::default(), |guard| guard.clone())
 }
 
 /// Ask whether a newer version is published.
@@ -481,7 +480,7 @@ mod tests {
         ];
         for e in errors {
             let msg = e.user_message();
-            assert!(!msg.is_empty());
+            assert_ne!(msg, "");
             // The transport is an implementation detail of `update/plugin.rs`.
             assert!(!msg.contains("reqwest"), "leaked internals: {msg}");
             assert!(!msg.contains("minisign"), "leaked internals: {msg}");

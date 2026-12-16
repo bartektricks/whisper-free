@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn nothing_needs_clearing_when_no_modifier_is_held() {
-        assert!(modifiers_to_clear(|_| false).is_empty());
+        assert_eq!(modifiers_to_clear(|_| false), Vec::<VIRTUAL_KEY>::new());
     }
 
     #[test]
@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn control_is_never_cleared_because_the_paste_needs_it() {
-        assert!(modifiers_to_clear(|key| key == VK_CONTROL).is_empty());
+        assert_eq!(modifiers_to_clear(|key| key == VK_CONTROL), Vec::<VIRTUAL_KEY>::new());
     }
 
     #[test]
