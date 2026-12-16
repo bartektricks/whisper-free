@@ -11,7 +11,8 @@ cross-compiled from macOS.
    or the tests.
 2. Bump the version in `src-tauri/Cargo.toml` and `package.json`. They must match, and the
    run fails immediately if they drift. `tauri.conf.json` has no `version` key on purpose —
-   Tauri falls back to the crate version.
+   Tauri falls back to the crate version. A version whose tag already exists on another
+   commit is refused: publishing to it would replace a shipped release's files.
 3. `cd src-tauri && cargo check` to update `Cargo.lock`. Commit and push all three files.
 4. **Actions › Release › Run workflow**, pick the branch, and choose:
 

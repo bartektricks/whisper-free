@@ -83,6 +83,20 @@ jobs:
             exit 1
           fi
 
+          # A tag already on another commit belongs to a release that has shipped.
+          # Publishing to it replaces that release's files with a build of different
+          # code under the same version number, and nothing stops it: a forgotten
+          # bump overwrote 0.7.0's Windows installer and latest.json this way. The
+          # same commit is let through, so a run whose macOS job never got a runner
+          # can simply be run again.
+          if [ "$IN_PUBLISH" != "artifacts only (no release, no tag)" ]; then
+            tagged=$(git ls-remote --tags origin "refs/tags/$tag" | tail -1 | cut -f1)
+            if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
+              echo "::error::tag $tag is already on ${tagged:0:7}, and this run is building ${GITHUB_SHA:0:7}. Bump the version in src-tauri/Cargo.toml and package.json first."
+              exit 1
+            fi
+          fi
+
           mac='{"platform":"macos-latest","target":"aarch64-apple-darwin"}'
           win='{"platform":"windows-latest","target":"x86_64-pc-windows-msvc"}'
           case "$IN_PLATFORMS" in
