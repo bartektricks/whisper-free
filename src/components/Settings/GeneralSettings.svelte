@@ -320,6 +320,21 @@
         </button>
       {/each}
     </div>
+
+    <label class="checkbox preview">
+      <input
+        type="checkbox"
+        checked={$settings.live_preview}
+        disabled={!$settings.show_overlay}
+        onchange={(e) => settings.update({ live_preview: e.currentTarget.checked })}
+      />
+      Show the words as you speak
+    </label>
+    <p class="note">
+      The overlay grows to show what it has heard so far. The last phrase is a rough guess,
+      shown dimmed, and is finished properly when you stop. Anyone who can see your screen
+      can read it.
+    </p>
   </Row>
 </section>
 
@@ -384,6 +399,17 @@
     display: inline-flex;
     align-items: center;
     gap: 7px;
+  }
+
+  .checkbox.preview {
+    margin-top: 12px;
+  }
+
+  .note {
+    margin: 4px 0 0;
+    font-size: 12px;
+    color: var(--text-dim);
+    max-width: 56ch;
   }
 
   /* A miniature of the screen: nine cells, positioned as the overlay will be. */

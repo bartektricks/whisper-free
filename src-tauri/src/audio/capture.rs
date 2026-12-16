@@ -11,7 +11,7 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, StreamConfig, SupportedStreamConfig};
 
-use super::resample::{resample_mono, to_mono};
+use super::resample::{to_mono, StreamingResampler};
 use super::{AudioDevice, AudioError, TARGET_SAMPLE_RATE};
 use crate::asr::AudioBuffer;
 
@@ -19,11 +19,26 @@ use crate::asr::AudioBuffer;
 /// is about 38 MB.
 const MAX_RECORDING_SECS: usize = 600;
 
+/// Identifies one recording, from `start` to `stop` or `cancel`.
+///
+/// Decoding while the user talks reads the audio of a take that is still
+/// running, from a thread of its own. Escape followed by a quick second press
+/// can start a new take before that thread has noticed the first one ended,
+/// and without this it would carry on reading the new one from where the old
+/// one left off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TakeId(u64);
+
 enum Command {
     ListDevices(Sender<Result<Vec<AudioDevice>, AudioError>>),
     Start {
         device: Option<String>,
-        reply: Sender<Result<(), AudioError>>,
+        reply: Sender<Result<TakeId, AudioError>>,
+    },
+    Peek {
+        take: TakeId,
+        from: usize,
+        reply: Sender<Result<Vec<f32>, AudioError>>,
     },
     Stop {
         reply: Sender<Result<AudioBuffer, AudioError>>,
@@ -81,8 +96,24 @@ impl AudioEngine {
     /// [`AudioError::AlreadyRecording`] when a take is in flight,
     /// [`AudioError::PermissionDenied`] when microphone access is refused, or
     /// [`AudioError::DeviceUnavailable`] when the chosen device has gone.
-    pub fn start(&self, device: Option<String>) -> Result<(), AudioError> {
+    pub fn start(&self, device: Option<String>) -> Result<TakeId, AudioError> {
         self.request(|reply| Command::Start { device, reply })?
+    }
+
+    /// The take's 16 kHz mono audio so far, from sample `from` onwards.
+    ///
+    /// The samples are the ones [`stop`](Self::stop) will return at the same
+    /// positions: the conversion runs once, as the audio arrives, and stop
+    /// only finishes it. That is what lets a recording be decoded in pieces
+    /// while it is still being made (decision 0014).
+    ///
+    /// # Errors
+    ///
+    /// [`AudioError::NotRecording`] when `take` is not the take running now,
+    /// which includes one that has since stopped or been cancelled, or
+    /// [`AudioError::Resample`] when the conversion fails.
+    pub fn peek(&self, take: TakeId, from: usize) -> Result<Vec<f32>, AudioError> {
+        self.request(|reply| Command::Peek { take, from, reply })?
     }
 
     /// Stop capturing and return the audio as 16 kHz mono.
@@ -114,16 +145,74 @@ impl AudioEngine {
 
 /// State for one in-progress recording.
 struct Active {
+    take: TakeId,
     /// Held only to keep the capture alive; dropping it stops the callbacks.
     stream: cpal::Stream,
+    /// What the callback appends to, at the device's own rate and layout.
     samples: Arc<Mutex<Vec<f32>>>,
-    channels: u16,
-    sample_rate: u32,
     device_name: String,
+    /// The same audio as 16 kHz mono, as far as it has been converted.
+    converter: Converter,
+}
+
+/// Turns the raw capture into the ASR contract as it arrives.
+struct Converter {
+    channels: u16,
+    resampler: StreamingResampler,
+    /// How far into the raw buffer conversion has got, in samples. Always a
+    /// whole number of frames.
+    consumed: usize,
+    converted: Vec<f32>,
+}
+
+impl Converter {
+    fn new(channels: u16, sample_rate: u32) -> Result<Self, AudioError> {
+        Ok(Self {
+            channels,
+            resampler: StreamingResampler::new(sample_rate, TARGET_SAMPLE_RATE)?,
+            consumed: 0,
+            converted: Vec::new(),
+        })
+    }
+
+    /// Convert whatever the callback has appended since the last call.
+    ///
+    /// The lock is held only to copy the new samples out. The callback runs on
+    /// the audio device's real-time thread and takes the same lock, so the
+    /// conversion itself must not happen while holding it.
+    fn catch_up(&mut self, samples: &Mutex<Vec<f32>>) -> Result<(), AudioError> {
+        let fresh = {
+            let guard = match samples.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let available = guard.len().saturating_sub(self.consumed);
+            // Only whole frames: a stereo pair split across two calls would
+            // be averaged with the wrong partner.
+            let channels = usize::from(self.channels.max(1));
+            let whole = available.saturating_sub(available.checked_rem(channels).unwrap_or(0));
+            let end = self.consumed.saturating_add(whole);
+            guard.get(self.consumed..end).unwrap_or_default().to_vec()
+        };
+        self.consumed = self.consumed.saturating_add(fresh.len());
+        let mono = to_mono(&fresh, self.channels);
+        let converted = self.resampler.push(&mono)?;
+        self.converted.extend(converted);
+        Ok(())
+    }
+
+    /// Convert the rest and flush the resampler, returning the whole take.
+    fn finish(mut self, samples: &Mutex<Vec<f32>>) -> Result<Vec<f32>, AudioError> {
+        self.catch_up(samples)?;
+        let mut converted = self.converted;
+        converted.extend(self.resampler.finish()?);
+        Ok(converted)
+    }
 }
 
 fn audio_thread(rx: &Receiver<Command>) {
     let mut active: Option<Active> = None;
+    let mut next_take = 0u64;
 
     while let Ok(command) = rx.recv() {
         match command {
@@ -138,22 +227,29 @@ fn audio_thread(rx: &Receiver<Command>) {
                     let _ = reply.send(Err(AudioError::AlreadyRecording));
                     continue;
                 }
-                match start_stream(device.as_deref()) {
+                next_take = next_take.wrapping_add(1);
+                match start_stream(device.as_deref(), TakeId(next_take)) {
                     Ok(started) => {
-                        tracing::info!(
-                            event = "recording_started",
-                            device = %started.device_name,
-                            sample_rate = started.sample_rate,
-                            channels = started.channels
-                        );
+                        let take = started.take;
                         active = Some(started);
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(Ok(take));
                     }
                     Err(e) => {
                         tracing::warn!(event = "recording_start_failed", error = %e);
                         let _ = reply.send(Err(e));
                     }
                 }
+            }
+            Command::Peek { take, from, reply } => {
+                let Some(current) = active.as_mut().filter(|a| a.take == take) else {
+                    let _ = reply.send(Err(AudioError::NotRecording));
+                    continue;
+                };
+                let result = current
+                    .converter
+                    .catch_up(&current.samples)
+                    .map(|()| current.converter.converted.get(from..).unwrap_or_default().to_vec());
+                let _ = reply.send(result);
             }
             Command::Stop { reply } => {
                 let Some(current) = active.take() else {
@@ -177,27 +273,27 @@ fn finish(active: Active) -> Result<AudioBuffer, AudioError> {
     let Active {
         stream,
         samples,
-        channels,
-        sample_rate,
         device_name,
+        converter,
+        ..
     } = active;
 
     // Dropping the stream first guarantees no callback is still appending.
     drop(stream);
 
-    let raw = match samples.lock() {
-        Ok(mut guard) => std::mem::take(&mut *guard),
-        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+    let captured = match samples.lock() {
+        Ok(guard) => guard.len(),
+        Err(poisoned) => poisoned.into_inner().len(),
     };
-
-    if raw.is_empty() {
+    if captured == 0 {
         tracing::warn!(event = "recording_stopped", device = %device_name, samples = 0);
         return Err(AudioError::Empty);
     }
 
-    let mono = to_mono(&raw, channels);
-    let resampled = resample_mono(&mono, sample_rate, TARGET_SAMPLE_RATE)?;
-    let buffer = AudioBuffer::new(resampled, TARGET_SAMPLE_RATE);
+    // Most of the take was converted while it was being recorded; this is only
+    // the last stretch and the resampler's flush.
+    let converted = converter.finish(&samples)?;
+    let buffer = AudioBuffer::new(converted, TARGET_SAMPLE_RATE);
 
     // Sample counts and durations only — never the audio itself (plan §18).
     tracing::info!(
@@ -291,7 +387,7 @@ fn pick_config(device: &Device) -> Result<SupportedStreamConfig, AudioError> {
         .map_err(|e| AudioError::StreamStart(e.to_string()))
 }
 
-fn start_stream(requested: Option<&str>) -> Result<Active, AudioError> {
+fn start_stream(requested: Option<&str>, take: TakeId) -> Result<Active, AudioError> {
     let device = find_device(requested)?;
     let device_name = device.to_string();
     let supported = pick_config(&device)?;
@@ -336,16 +432,27 @@ fn start_stream(requested: Option<&str>) -> Result<Active, AudioError> {
         }
     }?;
 
+    // Built before the stream starts, so a rate the resampler refuses fails
+    // the start rather than the stop, when the user has already spoken.
+    let converter = Converter::new(channels, sample_rate)?;
+
     stream
         .play()
         .map_err(|e| AudioError::StreamStart(e.to_string()))?;
 
+    tracing::info!(
+        event = "recording_started",
+        device = %device_name,
+        sample_rate,
+        channels
+    );
+
     Ok(Active {
+        take,
         stream,
         samples,
-        channels,
-        sample_rate,
         device_name,
+        converter,
     })
 }
 

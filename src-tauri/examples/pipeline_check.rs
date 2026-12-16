@@ -16,6 +16,17 @@
 //! cargo run --release --example pipeline_check -- \
 //!     --model canary-180m-flash --language en clip.wav
 //! ```
+//!
+//! `--live` feeds each file half a second at a time, the way the app decodes
+//! a recording while it is being made (decision 0014), and reports where it
+//! was cut and how long the decode left after "release" took. The policy
+//! flags override the engine's split policy for tuning, without a rebuild:
+//!
+//! ```sh
+//! cargo run --release --example pipeline_check -- --live \
+//!     --min-piece 4 --pause 0.35 --resume 0.15 --quiet-db -40 --below-speech-db 20 \
+//!     clip.wav
+//! ```
 
 // A developer diagnostic, not shipped code. Parsing a WAV header is byte
 // indexing and integer arithmetic by nature, and a command-line tool reports a
@@ -35,7 +46,8 @@ use std::path::PathBuf;
 
 use whisper_free_lib::asr::onnx::{OnnxEngine, OnnxRecognizer};
 use whisper_free_lib::asr::{
-    AudioBuffer, LanguageSelection, SpeechRecognizer, TranscriptionOptions,
+    AsrError, AudioBuffer, Capability, Language, LanguageSelection, SpeechRecognizer,
+    SplitPolicy, TranscriptionOptions,
 };
 use whisper_free_lib::dictionary::Dictionary;
 use whisper_free_lib::models::{download, ModelStore};
@@ -116,6 +128,66 @@ struct Args {
     files: Vec<PathBuf>,
     model_id: String,
     language: Option<String>,
+    live: bool,
+    policy: PolicyOverrides,
+}
+
+/// Split-policy values to try in place of the engine's own.
+#[derive(Default)]
+struct PolicyOverrides {
+    min_piece: Option<f32>,
+    pause: Option<f32>,
+    resume: Option<f32>,
+    quiet_db: Option<f32>,
+    below_speech_db: Option<f32>,
+}
+
+impl PolicyOverrides {
+    fn apply(&self, mut policy: SplitPolicy) -> SplitPolicy {
+        policy.min_piece_secs = self.min_piece.unwrap_or(policy.min_piece_secs);
+        policy.pause_secs = self.pause.unwrap_or(policy.pause_secs);
+        policy.resume_secs = self.resume.unwrap_or(policy.resume_secs);
+        policy.quiet_dbfs = self.quiet_db.unwrap_or(policy.quiet_dbfs);
+        policy.below_speech_db = self.below_speech_db.unwrap_or(policy.below_speech_db);
+        policy
+    }
+}
+
+/// The real recogniser with a split policy swapped in, so a policy can be
+/// measured before it is written into `asr/onnx.rs`.
+struct Tuned {
+    inner: OnnxRecognizer,
+    policy: SplitPolicy,
+}
+
+impl SpeechRecognizer for Tuned {
+    fn model_id(&self) -> &str {
+        self.inner.model_id()
+    }
+    fn supported_languages(&self) -> &[Language] {
+        self.inner.supported_languages()
+    }
+    fn capabilities(&self) -> &[Capability] {
+        self.inner.capabilities()
+    }
+    fn is_available(&self) -> bool {
+        self.inner.is_available()
+    }
+    fn load(&mut self) -> Result<(), AsrError> {
+        self.inner.load()
+    }
+    fn unload(&mut self) {
+        self.inner.unload();
+    }
+    fn is_loaded(&self) -> bool {
+        self.inner.is_loaded()
+    }
+    fn split_policy(&self) -> SplitPolicy {
+        self.policy
+    }
+    fn decode(&mut self, samples: &[f32], language: &LanguageSelection) -> Result<String, AsrError> {
+        self.inner.decode(samples, language)
+    }
 }
 
 fn parse_args() -> Args {
@@ -123,19 +195,39 @@ fn parse_args() -> Args {
         files: Vec::new(),
         model_id: "parakeet-tdt-0.6b-v3".to_string(),
         language: None,
+        live: false,
+        policy: PolicyOverrides::default(),
     };
 
     let mut raw = std::env::args().skip(1);
+    let number = |raw: &mut std::iter::Skip<std::env::Args>, flag: &str| -> Option<f32> {
+        let value = raw.next().and_then(|v| v.parse().ok());
+        if value.is_none() {
+            eprintln!("{flag} needs a number");
+            std::process::exit(2);
+        }
+        value
+    };
     while let Some(arg) = raw.next() {
         match arg.as_str() {
             "--model" => args.model_id = raw.next().unwrap_or_default(),
             "--language" => args.language = raw.next(),
+            "--live" => args.live = true,
+            "--min-piece" => args.policy.min_piece = number(&mut raw, &arg),
+            "--pause" => args.policy.pause = number(&mut raw, &arg),
+            "--resume" => args.policy.resume = number(&mut raw, &arg),
+            "--quiet-db" => args.policy.quiet_db = number(&mut raw, &arg),
+            "--below-speech-db" => args.policy.below_speech_db = number(&mut raw, &arg),
             _ => args.files.push(PathBuf::from(arg)),
         }
     }
 
     if args.files.is_empty() {
-        eprintln!("usage: pipeline_check [--model <id>] [--language <code>] <file.wav>...");
+        eprintln!(
+            "usage: pipeline_check [--model <id>] [--language <code>] [--live]\n       \
+             [--min-piece <s>] [--pause <s>] [--resume <s>] [--quiet-db <dB>]\n       \
+             [--below-speech-db <dB>] <file.wav>..."
+        );
         eprintln!("\nmodels:");
         for m in whisper_free_lib::models::of_kind(whisper_free_lib::models::ModelKind::Speech) {
             eprintln!("  {:<20} {}", m.id, m.name);
@@ -179,6 +271,8 @@ fn main() {
         files,
         model_id,
         language,
+        live,
+        policy,
     } = parse_args();
 
     let store = ModelStore::new(&data_dir());
@@ -206,7 +300,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let mut recognizer = OnnxRecognizer::new(
+    let inner = OnnxRecognizer::new(
         descriptor.id,
         engine,
         store.dir_for(descriptor.id),
@@ -214,6 +308,12 @@ fn main() {
         descriptor.capabilities.to_vec(),
         descriptor.files.iter().map(|f| f.name.to_string()).collect(),
     );
+    let tuned = policy.apply(inner.split_policy());
+    println!("Split policy: {tuned:?}");
+    let mut recognizer = Tuned {
+        inner,
+        policy: tuned,
+    };
 
     let started = std::time::Instant::now();
     if let Err(e) = recognizer.load() {
@@ -240,14 +340,21 @@ fn main() {
         let options = TranscriptionOptions {
             language: selection.clone(),
         };
-        match recognizer.transcribe(&audio, &options) {
+        let result = if live {
+            transcribe_live(&mut recognizer, &audio, &options)
+        } else {
+            recognizer.transcribe(&audio, &options)
+        };
+        match result {
             Ok(t) => {
                 println!("{}", path.display());
                 println!(
-                    "  {:.2}s audio -> {} ms  (RTF {:.3})",
+                    "  {:.2}s audio -> {} ms  (RTF {:.3}), {} piece(s), {} ms after release",
                     t.audio_duration.as_secs_f64(),
                     t.duration.as_millis(),
-                    t.real_time_factor()
+                    t.real_time_factor(),
+                    t.pieces,
+                    t.finish_duration.as_millis()
                 );
                 if t.is_empty() {
                     println!("  EMPTY RESULT (surfaced to the user, not swallowed)");
@@ -263,4 +370,29 @@ fn main() {
             Err(e) => println!("{}: transcription failed: {e}\n", path.display()),
         }
     }
+}
+
+/// Feed `audio` half a second at a time, as the app's `live` thread does, then
+/// finish it as the pipeline does on release.
+///
+/// Feeding here is as fast as the decodes allow rather than paced in real
+/// time. The app's `live` thread keeps up comfortably (a piece decodes in a
+/// fraction of its own length), so the time spent in `finish_stream` is the
+/// wait after release either way.
+fn transcribe_live(
+    recognizer: &mut Tuned,
+    audio: &AudioBuffer,
+    options: &TranscriptionOptions,
+) -> Result<whisper_free_lib::asr::Transcription, AsrError> {
+    let mut stream = recognizer.start_stream(options)?;
+    for step in audio.samples.chunks(8_000) {
+        recognizer.feed(&mut stream, step)?;
+    }
+    let cuts: Vec<String> = stream
+        .cuts()
+        .iter()
+        .map(|c| format!("{:.2}", *c as f64 / f64::from(audio.sample_rate)))
+        .collect();
+    println!("  cuts at [{}] s", cuts.join(", "));
+    recognizer.finish_stream(stream, audio)
 }

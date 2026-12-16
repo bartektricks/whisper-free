@@ -30,84 +30,205 @@ pub fn to_mono(interleaved: &[f32], channels: u16) -> Vec<f32> {
 
 /// Resample mono audio from `from_rate` to `to_rate`.
 ///
-/// Returns the input untouched when the rates already match.
+/// Returns the input untouched when the rates already match. The same
+/// conversion as pushing everything through a [`StreamingResampler`] at once,
+/// which is what it does: a recording converted as it arrives and one
+/// converted after the fact come out sample for sample alike.
 ///
 /// # Errors
 ///
 /// [`AudioError::Resample`] when a rate is zero or out of range, or when the
 /// resampler itself refuses the conversion.
 pub fn resample_mono(samples: &[f32], from_rate: u32, to_rate: u32) -> Result<Vec<f32>, AudioError> {
-    if from_rate == to_rate {
-        return Ok(samples.to_vec());
-    }
-    if from_rate == 0 || to_rate == 0 {
-        return Err(AudioError::Resample("sample rate of zero".into()));
-    }
-    if samples.is_empty() {
-        return Ok(Vec::new());
+    let mut resampler = StreamingResampler::new(from_rate, to_rate)?;
+    let mut out = resampler.push(samples)?;
+    out.extend(resampler.finish()?);
+    Ok(out)
+}
+
+/// Converts mono audio a piece at a time, as it arrives (decision 0014).
+///
+/// A recording is decoded while it is still being made, so its 16 kHz form has
+/// to exist before the microphone closes. Converting each new stretch on its
+/// own would put a filter transient at every seam; this keeps one resampler
+/// alive across the whole take instead, so the output is the same as
+/// converting the finished recording in one go.
+pub struct StreamingResampler {
+    /// `None` when the rates already match and samples pass straight through.
+    inner: Option<Fft<f32>>,
+    from_rate: usize,
+    to_rate: usize,
+    /// Input that does not yet fill a whole chunk.
+    pending: Vec<f32>,
+    /// Output frames the resampler emits before the first real one, still to
+    /// be dropped from the head.
+    to_trim: usize,
+    input_total: usize,
+    /// Output frames handed back to the caller so far.
+    emitted: usize,
+}
+
+impl StreamingResampler {
+    /// # Errors
+    ///
+    /// [`AudioError::Resample`] when a rate is zero or out of range, or when
+    /// the resampler refuses the pair.
+    pub fn new(from_rate: u32, to_rate: u32) -> Result<Self, AudioError> {
+        if from_rate == 0 || to_rate == 0 {
+            return Err(AudioError::Resample("sample rate of zero".into()));
+        }
+        let rate_as_usize = |rate: u32| {
+            usize::try_from(rate).map_err(|_| AudioError::Resample("sample rate out of range".into()))
+        };
+        let from = rate_as_usize(from_rate)?;
+        let to = rate_as_usize(to_rate)?;
+
+        let inner = if from == to {
+            None
+        } else {
+            Some(
+                Fft::<f32>::new(from, to, CHUNK, CHANNELS, FixedSync::Input)
+                    .map_err(|e| AudioError::Resample(e.to_string()))?,
+            )
+        };
+        let to_trim = inner.as_ref().map_or(0, Resampler::output_delay);
+
+        Ok(Self {
+            inner,
+            from_rate: from,
+            to_rate: to,
+            pending: Vec::new(),
+            to_trim,
+            input_total: 0,
+            emitted: 0,
+        })
     }
 
-    let rate_as_usize = |rate: u32| {
-        usize::try_from(rate).map_err(|_| AudioError::Resample("sample rate out of range".into()))
+    /// Hand over more input and get back whatever output it completes.
+    ///
+    /// Input is converted in whole chunks, so a call may return nothing and
+    /// the samples wait for the next one; [`finish`](Self::finish) flushes
+    /// whatever is left.
+    ///
+    /// # Errors
+    ///
+    /// [`AudioError::Resample`] when the resampler refuses a chunk.
+    pub fn push(&mut self, samples: &[f32]) -> Result<Vec<f32>, AudioError> {
+        self.input_total = self.input_total.saturating_add(samples.len());
+        let Some(resampler) = self.inner.as_mut() else {
+            self.emitted = self.emitted.saturating_add(samples.len());
+            return Ok(samples.to_vec());
+        };
+
+        self.pending.extend_from_slice(samples);
+        let mut out = Vec::new();
+        let mut consumed = 0usize;
+        loop {
+            let next = resampler.input_frames_next();
+            if self.pending.len().saturating_sub(consumed) < next {
+                break;
+            }
+            let end = consumed.saturating_add(next);
+            let chunk = self.pending.get(consumed..end).unwrap_or_default();
+            let (used, _) = process_chunk(resampler, chunk, None, &mut out)?;
+            // A synchronous resampler takes exactly what it asked for; the
+            // floor only guards against a loop that never advances.
+            consumed = consumed.saturating_add(used.max(1));
+        }
+        self.pending.drain(..consumed.min(self.pending.len()));
+
+        let out = self.trim_head(out);
+        self.emitted = self.emitted.saturating_add(out.len());
+        Ok(out)
+    }
+
+    /// Flush the input that never filled a chunk, and the resampler's own
+    /// delay, and return the last of the output.
+    ///
+    /// Afterwards the output as a whole is exactly as long as the input's
+    /// duration justifies, rounded up. Zeros are pumped through until it is,
+    /// the way rubato's own `process_all` does it: without them the last few
+    /// milliseconds of a recording would still be inside the filter.
+    ///
+    /// # Errors
+    ///
+    /// [`AudioError::Resample`] when the resampler refuses the flush.
+    pub fn finish(mut self) -> Result<Vec<f32>, AudioError> {
+        let Some(mut resampler) = self.inner.take() else {
+            return Ok(Vec::new());
+        };
+
+        // ceil(input × to ÷ from), in integers.
+        let expected = self
+            .input_total
+            .saturating_mul(self.to_rate)
+            .saturating_add(self.from_rate.saturating_sub(1))
+            .checked_div(self.from_rate)
+            .unwrap_or(0);
+        let owed = expected.saturating_sub(self.emitted);
+
+        let mut produced = Vec::new();
+        let pending = std::mem::take(&mut self.pending);
+        if !pending.is_empty() {
+            process_chunk(&mut resampler, &pending, Some(pending.len()), &mut produced)?;
+        }
+        let mut tail = self.trim_head(produced);
+
+        while tail.len() < owed {
+            let mut more = Vec::new();
+            let (_, count) = process_chunk(&mut resampler, &[], Some(0), &mut more)?;
+            if count == 0 {
+                break; // nothing more will come; stop rather than spin
+            }
+            tail.extend(self.trim_head(more));
+        }
+        tail.truncate(owed);
+        Ok(tail)
+    }
+
+    /// Drop the part of `out` that still falls inside the resampler's delay.
+    fn trim_head(&mut self, mut out: Vec<f32>) -> Vec<f32> {
+        let cut = self.to_trim.min(out.len());
+        self.to_trim = self.to_trim.saturating_sub(cut);
+        out.drain(..cut);
+        out
+    }
+}
+
+/// Run one chunk through the resampler, appending what it produces to `out`.
+///
+/// `partial` is `Some(n)` when `chunk` holds fewer frames than the resampler
+/// wants, which it then pads with silence.
+fn process_chunk(
+    resampler: &mut Fft<f32>,
+    chunk: &[f32],
+    partial: Option<usize>,
+    out: &mut Vec<f32>,
+) -> Result<(usize, usize), AudioError> {
+    let want = resampler.input_frames_next();
+    // The adapter must be able to describe `want` frames even when fewer are
+    // real; the resampler reads only `partial` of them and pads the rest.
+    let mut input_frames = chunk.to_vec();
+    if input_frames.len() < want {
+        input_frames.resize(want, 0.0);
+    }
+    let input = InterleavedSlice::new(&input_frames, CHANNELS, input_frames.len())
+        .map_err(|e| AudioError::Resample(e.to_string()))?;
+
+    let capacity = resampler.output_frames_max();
+    let mut buffer = vec![0.0f32; capacity];
+    let mut output = InterleavedSlice::new_mut(&mut buffer, CHANNELS, capacity)
+        .map_err(|e| AudioError::Resample(e.to_string()))?;
+
+    let indexing = Indexing {
+        partial_len: partial,
+        ..Indexing::new()
     };
-    let from_usize = rate_as_usize(from_rate)?;
-    let to_usize = rate_as_usize(to_rate)?;
-
-    let mut resampler = Fft::<f32>::new(from_usize, to_usize, CHUNK, CHANNELS, FixedSync::Input)
-        .map_err(|e| AudioError::Resample(e.to_string()))?;
-
-    let input_frames = samples.len();
-    // ceil(input_frames × to_rate ÷ from_rate), in integers: this sizes the
-    // output buffer, so rounding down would clip the tail.
-    let expected_out = input_frames
-        .saturating_mul(to_usize)
-        .saturating_add(from_usize.saturating_sub(1))
-        .checked_div(from_usize)
-        .unwrap_or(0);
-    let delay = resampler.output_delay();
-
-    // Room for the delay at the head and the zero-padded tail of the final
-    // partial chunk, both of which get trimmed below.
-    let mut out = vec![
-        0.0f32;
-        expected_out
-            .saturating_add(delay)
-            .saturating_add(CHUNK.saturating_mul(2))
-    ];
-
-    let input = InterleavedSlice::new(samples, CHANNELS, input_frames)
-        .map_err(|e| AudioError::Resample(e.to_string()))?;
-    let out_capacity = out.len();
-    let mut output = InterleavedSlice::new_mut(&mut out, CHANNELS, out_capacity)
-        .map_err(|e| AudioError::Resample(e.to_string()))?;
-
-    let mut indexing = Indexing::new();
-    let mut frames_left = input_frames;
-    let mut next = resampler.input_frames_next();
-
-    while frames_left >= next {
-        let (used, produced) = resampler
-            .process_into_buffer(&input, &mut output, Some(&indexing))
-            .map_err(|e| AudioError::Resample(e.to_string()))?;
-        indexing.input_offset = indexing.input_offset.saturating_add(used);
-        indexing.output_offset = indexing.output_offset.saturating_add(produced);
-        frames_left = frames_left.saturating_sub(used);
-        next = resampler.input_frames_next();
-    }
-
-    // Flush the remainder, which is shorter than a full chunk.
-    indexing.partial_len = Some(frames_left);
-    resampler
+    let (used, produced) = resampler
         .process_into_buffer(&input, &mut output, Some(&indexing))
         .map_err(|e| AudioError::Resample(e.to_string()))?;
-
-    // Drop the resampler's start-up delay, then keep only as much as the input
-    // duration justifies — the rest is padding from the final partial chunk.
-    let end = delay.saturating_add(expected_out).min(out.len());
-    Ok(out
-        .get(delay.min(end)..end)
-        .unwrap_or_default()
-        .to_vec())
+    out.extend_from_slice(buffer.get(..produced).unwrap_or_default());
+    Ok((used, produced))
 }
 
 #[cfg(test)]
@@ -156,7 +277,7 @@ mod tests {
 
     #[test]
     fn empty_input_yields_empty_output() {
-        assert!(resample_mono(&[], 48_000, 16_000).unwrap().is_empty());
+        assert_eq!(resample_mono(&[], 48_000, 16_000).unwrap(), Vec::<f32>::new());
     }
 
     #[test]
@@ -208,6 +329,57 @@ mod tests {
             (measured - freq).abs() < 5.0,
             "expected ~{freq} Hz, measured {measured} Hz"
         );
+    }
+
+    fn sine(rate: u32, seconds: f32) -> Vec<f32> {
+        let len = (rate as f32 * seconds) as usize;
+        (0..len)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / rate as f32).sin() * 0.5)
+            .collect()
+    }
+
+    #[test]
+    fn converting_as_audio_arrives_matches_converting_it_all_at_once() {
+        // The live path converts a recording in whatever pieces the audio
+        // thread happens to hand over, and the stop path finishes the same
+        // conversion. Decoding a piece and then the rest must see the very
+        // samples a one-shot conversion would have produced.
+        let input = sine(48_000, 2.3);
+        let whole = resample_mono(&input, 48_000, 16_000).unwrap();
+
+        for piece in [1, 7, 480, 1023, 1024, 1025, 24_000] {
+            let mut resampler = StreamingResampler::new(48_000, 16_000).unwrap();
+            let mut streamed = Vec::new();
+            for chunk in input.chunks(piece) {
+                streamed.extend(resampler.push(chunk).unwrap());
+            }
+            streamed.extend(resampler.finish().unwrap());
+            assert_eq!(streamed, whole, "pieces of {piece} samples diverged");
+        }
+    }
+
+    #[test]
+    fn matching_rates_pass_through_piece_by_piece() {
+        let input: Vec<f32> = (0..5_000).map(|i| i as f32 / 5_000.0).collect();
+        let mut resampler = StreamingResampler::new(16_000, 16_000).unwrap();
+        let mut streamed = Vec::new();
+        for chunk in input.chunks(333) {
+            streamed.extend(resampler.push(chunk).unwrap());
+        }
+        streamed.extend(resampler.finish().unwrap());
+        assert_eq!(streamed, input);
+    }
+
+    #[test]
+    fn the_end_of_a_recording_survives_the_filter_delay() {
+        // Without pumping the resampler's delay out, the final `output_delay`
+        // frames came back as the zeros the output was allocated with: 43 of
+        // them from 48 kHz, 80 from 44.1 kHz. Only milliseconds, but they are
+        // the end of the last word, so the check looks inside that window.
+        let out = resample_mono(&sine(48_000, 1.0), 48_000, 16_000).unwrap();
+        let tail = &out[out.len() - 16..];
+        let peak = tail.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.3, "the tail went quiet: peak {peak}");
     }
 
     #[test]

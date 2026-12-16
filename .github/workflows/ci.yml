@@ -37,8 +37,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned, not `@stable`: from Rust 1.100 Cargo nests the build directory
+      # one level deeper, and `ort-sys` 2.0.0-rc.12 (pinned by `transcribe-rs`)
+      # then panics on Windows copying its DLLs. Fixed in `ort-sys` rc.13; move
+      # back to `@stable` once `ort` is upgraded past rc.12.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.99.1
           components: clippy
 
       # The frontend is only built here because `tauri::generate_context!`

@@ -1,6 +1,7 @@
 # 0008 — A second speech model, and choosing a language
 
-**Status:** accepted
+**Status:** accepted, and amended in part by
+[0014](0014-decoding-while-recording.md)
 **Date:** 2026-08-25
 **Applies to:** `asr/`, `models/`, Settings › Speech; extends decision 0001, which chose the speech runtime
 
@@ -114,8 +115,9 @@ one file that may name `transcribe-rs`, and a further model in either family is 
   from the source, and a mismatch reads as a translation request. Picking the wrong
   language therefore fails silently and plausibly, which is worse than failing loudly.
   This is why `normalise_language` never leaves a selection the model cannot honour.
-- **Chunking for Canary is inherited, not measured.** `Chunking::CANARY` is
-  `Chunking::PARAKEET`. Canary is an attention encoder-decoder and has no reason to share
+- **Chunking for Canary is inherited, not measured.** (Since reversed by decision 0014:
+  the split policy that replaced `Chunking` was measured on Canary 1B v2, and it is
+  Parakeet that inherits it now.) `Chunking::CANARY` is `Chunking::PARAKEET`. Canary is an attention encoder-decoder and has no reason to share
   the failure decision 0001 measured, so this is a safe default rather than a finding:
   shorter chunks cost a little context at the seams and never break a model that could
   have taken longer ones. Measure before raising it.

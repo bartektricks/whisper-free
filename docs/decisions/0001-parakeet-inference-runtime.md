@@ -1,8 +1,16 @@
 # 0001 — Parakeet inference runtime on Apple Silicon
 
-**Status:** accepted
+**Status:** accepted, and amended in part by
+[0014](0014-decoding-while-recording.md)
 **Date:** 2026-08-12
 **Applies to:** plan §5, §6, §25 (milestone 4)
+
+> **What 0014 changed.** `EnergyAdaptiveChunked` is no longer used. A recording is now cut
+> at pauses while it is being made, and each piece decoded as it is finished. The first
+> requirement below still holds and is still tested: no single decode is handed more than
+> 18 s, because the split rule forces a cut at the quietest frame within 15 ± 3 s when no
+> pause comes first, which is the rule the library applied. The second requirement is
+> untouched.
 
 This is the technical decision required before the ASR layer is implemented. It is
 based on measurements taken on the target machine, not on vendor claims.

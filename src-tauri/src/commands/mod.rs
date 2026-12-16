@@ -104,6 +104,7 @@ pub fn update_settings(
         let current = ctx.settings.lock().map_err(lock_err)?;
         current.show_overlay != settings.show_overlay
             || current.overlay_anchor != settings.overlay_anchor
+            || current.live_preview != settings.live_preview
     };
 
     let model_changed = {
@@ -325,7 +326,9 @@ pub struct MicrophoneTest {
 pub fn start_microphone_test(ctx: State<'_, AppContext>) -> CommandResult<()> {
     let device = ctx.settings.lock().map_err(lock_err)?.input_device.clone();
 
-    ctx.audio.start(device).map_err(|e| {
+    // The take id only matters to decoding while recording, which the test
+    // never does.
+    ctx.audio.start(device).map(drop).map_err(|e| {
         tracing::warn!(error = %e, "microphone test could not start");
         e.user_message()
     })

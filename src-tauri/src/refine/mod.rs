@@ -167,7 +167,7 @@ mod tests {
         ];
         for e in errors {
             let msg = user_message(&e);
-            assert!(!msg.is_empty());
+            assert_ne!(msg, "");
             for internal in [
                 "ort", "onnx", "tokenizer", "tensor", "kv", "past_key_values", "logits", "f16",
             ] {

@@ -118,6 +118,21 @@ outright when `settings.language` pins a non-English language: the cleanup model
 English-only, and a normaliser handed another language translates it, fluently, exactly the
 way a Canary model given the wrong language does.
 
+**Decoding while recording (`live.rs`)** is why release no longer waits for everything
+said before it (decision 0014). `begin` starts a `live` thread per take that feeds the
+take's audio to an `asr::Stream` twice a second, and the stream decodes each piece once a
+pause has finished it. The thread **owns its stream** and returns it from `Feeder::finish`;
+that ownership, not an id, is what keeps a cancelled take's thread away from the next
+take. In `finish` **the order is load-bearing**: `audio.stop()` first, so the microphone
+closes and the mute lifts on release, then `Transcribing`, then join the thread, then
+`finish_stream`, falling back to `transcribe` on any error. `cancel` runs on the hotkey
+handler, so it drops the feeder rather than joining it, and `begin` checks for a model
+with `try_lock` because a leftover decode can hold the recogniser for most of a second.
+Advisory like refinement: no `AppState`, no error enum, and the stream never holds the
+only copy of anything. With `settings.live_preview` (off by default) it also sends
+`live_transcript` to the overlay window alone: finished pieces, and a rough re-decode of
+the unfinished one, dimmed and never pasted.
+
 **Updates (`update/`)** are advisory in the same sense refinement is: the module never
 touches `AppState`, so a failed check is a line in Settings › Updates rather than an error
 banner over an app that still transcribes. Status travels on its own `update_status_changed`
@@ -216,7 +231,11 @@ the recording or merely discards the pending transcription is decided by the
 **Audio (`audio/capture.rs`)** — `cpal::Stream` is `!Send` on macOS, so one thread owns
 the stream for its whole life and everything else sends `Command`s over a channel and
 waits for a reply. The audio contract is fixed at 16 kHz mono f32 in `[-1, 1]`; downmix
-and resampling happen on stop.
+and resampling happen as the take grows, so `peek` can hand the `live` thread the audio so
+far and `stop` only converts the remainder. `start` returns a `TakeId` and `peek` refuses
+any other take's, so a thread left over from one recording can never read the next. A
+`peek` copies whole frames under the lock and converts them after releasing it: the
+real-time callback must never wait on a resampler.
 
 **Four load-bearing boundaries** (keep them intact):
 
@@ -225,10 +244,14 @@ and resampling happen on stop.
   ONNX, quantisation, or chunk sizes; `OnnxRecognizer` holds a `Box<dyn SpeechModel>` and
   dispatches on `OnnxEngine`, so another model in a family already supported is a
   `ModelDescriptor` and nothing else. A new *family* is one `OnnxEngine` variant, one
-  `EngineKind` variant, and one arm in `build_recognizer` (`lib.rs`). Chunk sizes belong
-  to the engine (`Chunking`), not the module: decision 0001's numbers were measured for
-  Parakeet and Canary only inherits them. See
-  `docs/decisions/0008-a-second-speech-model-and-language-choice.md`.
+  `EngineKind` variant, and one arm in `build_recognizer` (`lib.rs`). A recogniser
+  implements only `split_policy` and `decode`; `transcribe` and the stream verbs are
+  provided by the trait on top of `asr/stream.rs`, so **`transcribe` is a stream fed
+  everything at once** and the live path and the fallback cannot drift apart. Where a
+  recording is cut is `asr/segment.rs`, pure and causal; how long a piece may be is the
+  engine's (`SplitPolicy` in `onnx.rs`), tuned on Canary 1B v2 and inherited by Parakeet.
+  See `docs/decisions/0008-a-second-speech-model-and-language-choice.md` and
+  `0014-decoding-while-recording.md`.
 - `refine/` — outside this module the app only knows `text -> text`, via the
   `TextRefiner` trait. `refine/onnx.rs` is the only file that may name `ort`,
   `tokenizers`, a KV cache, or a graph input name. `refine/guard.rs` and
@@ -332,10 +355,11 @@ denied in it. `src/overlay/` must not import `app.css`: it paints `body` opaque.
   `CoreAudio`, `NSPasteboard`, `SendInput`, …) — a new variant needs an arm and usually a
   test. Anything naming an OS settings pane or a shortcut comes from `platform::strings`,
   never a literal, or the message is wrong on the other platform.
-- **An empty transcription is a surfaced outcome, never a silent no-op**, and audio over
-  `CHUNK_THRESHOLD_SECS` (18 s) must be chunk-decoded. Both come from a measured failure
+- **An empty transcription is a surfaced outcome, never a silent no-op**, and no single
+  decode may be handed more than 18 s of audio (`SplitPolicy::max_piece`, enforced by the
+  forced cut in `asr/segment.rs` and tested there). Both come from a measured failure
   mode; see `docs/decisions/0001-parakeet-inference-runtime.md` before touching the
-  constants in `asr/parakeet.rs`. That ADR also documents why the execution provider is
+  policies in `asr/onnx.rs`. That ADR also documents why the execution provider is
   CPU and not CoreML (2.9× slower, 4.5× the memory on this int8 graph).
 - **A refinement never costs the user their words.** `refine/guard.rs` judges every
   proposal against the raw transcription and rejects anything that strays. There are two

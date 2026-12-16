@@ -1,9 +1,10 @@
 //! The ONNX speech recognisers, via `transcribe-rs` (plan §6, §23.5, §23.7).
 //!
 //! This is the only file that knows any particular speech model exists.
-//! Everything model-specific — the ONNX layout, quantisation, chunk sizes, the
-//! crate's own API — stops here. Adding a model is a `ModelDescriptor` plus, if
-//! it is a family we do not run yet, one [`OnnxEngine`] variant.
+//! Everything model-specific stops here: the ONNX layout, quantisation, how
+//! long a piece of audio a model is handed, and the crate's own API. Adding a
+//! model is a `ModelDescriptor` plus, if it is a family we do not run yet, one
+//! [`OnnxEngine`] variant.
 //!
 //! The Parakeet choices below are justified by measurement in
 //! `docs/decisions/0001-parakeet-inference-runtime.md`.
@@ -14,43 +15,43 @@ use std::time::Instant;
 use transcribe_rs::onnx::canary::CanaryModel;
 use transcribe_rs::onnx::parakeet::ParakeetModel;
 use transcribe_rs::onnx::Quantization;
-use transcribe_rs::transcriber::{EnergyAdaptiveChunked, EnergyAdaptiveConfig, Transcriber};
 use transcribe_rs::{set_ort_accelerator, OrtAccelerator, SpeechModel, TranscribeOptions};
 
-use super::{
-    AsrError, AudioBuffer, Capability, Language, LanguageSelection, SpeechRecognizer,
-    Transcription, TranscriptionOptions,
-};
+use super::{AsrError, Capability, Language, LanguageSelection, SpeechRecognizer, SplitPolicy};
 
-/// How a recogniser splits audio too long to decode in one pass.
-#[derive(Debug, Clone, Copy)]
-pub struct Chunking {
-    /// Audio longer than this is decoded in chunks rather than in one pass.
-    pub threshold_secs: f64,
-    /// Target chunk length once chunking kicks in.
-    pub target_secs: f32,
-    /// Seconds either side of the target to hunt for a quiet split point, so
-    /// chunks break in pauses rather than mid-word.
-    pub search_secs: f32,
-}
+/// How a recording is cut into pieces for each model (decision 0014).
+mod policy {
+    use super::SplitPolicy;
 
-impl Chunking {
-    /// Measured for Parakeet in decision 0001: a single long buffer can decode
-    /// to an empty string even when it plainly contains speech, and ~15 s
-    /// chunks recover it. A 29 s clip failed; its first 15 s did not.
-    const PARAKEET: Self = Self {
-        threshold_secs: 18.0,
-        target_secs: 15.0,
-        search_secs: 3.0,
+    /// Measured on Canary 1B v2 for decision 0014; the forced cut is
+    /// decision 0001's.
+    ///
+    /// Pieces shorter than about 8 s cost Canary context: the same six
+    /// seconds decoded alone came back with words wrong that it got right
+    /// inside fifteen. Pieces longer than that bought no accuracy and only
+    /// lengthened the last one, which is the wait after release. A 0.2 s
+    /// pause is a clause or sentence boundary in ordinary dictation, and
+    /// cutting there cost nothing measurable against decoding whole.
+    ///
+    /// No piece is ever longer than 15 + 3 = 18 s, the old chunking threshold,
+    /// and speech that never pauses is cut exactly where the old chunker cut.
+    pub const CANARY: SplitPolicy = SplitPolicy {
+        min_piece_secs: 8.0,
+        pause_secs: 0.2,
+        resume_secs: 0.15,
+        quiet_dbfs: -40.0,
+        below_speech_db: 20.0,
+        force_target_secs: 15.0,
+        force_search_secs: 3.0,
     };
 
-    /// Inherited from Parakeet rather than measured for Canary.
+    /// Inherited from Canary; decision 0014 did not measure Parakeet.
     ///
-    /// Canary is an attention encoder-decoder and has no reason to share
-    /// Parakeet's failure, so this is a safe default and not a finding:
-    /// shorter chunks never break a model that could have taken longer ones,
-    /// they only cost a little context at the seams. Measure before raising it.
-    const CANARY: Self = Self::PARAKEET;
+    /// The ceiling is the one that matters here, and it is Parakeet's own:
+    /// decision 0001 found a single long Parakeet pass can decode to an empty
+    /// string even when it plainly contains speech, and that ~15 s pieces
+    /// recover it. Measure before shortening its pieces.
+    pub const PARAKEET: SplitPolicy = CANARY;
 }
 
 /// Which `transcribe-rs` model a recogniser drives.
@@ -64,10 +65,10 @@ pub enum OnnxEngine {
 }
 
 impl OnnxEngine {
-    const fn chunking(self) -> Chunking {
+    const fn split_policy(self) -> SplitPolicy {
         match self {
-            Self::Parakeet => Chunking::PARAKEET,
-            Self::Canary => Chunking::CANARY,
+            Self::Parakeet => policy::PARAKEET,
+            Self::Canary => policy::CANARY,
         }
     }
 
@@ -219,65 +220,32 @@ impl SpeechRecognizer for OnnxRecognizer {
         self.model.is_some()
     }
 
-    fn transcribe(
-        &mut self,
-        audio: &AudioBuffer,
-        options: &TranscriptionOptions,
-    ) -> Result<Transcription, AsrError> {
-        // Refused up front rather than silently ignored: Parakeet cannot be
-        // pinned to a language and Canary cannot detect one, so exactly one of
-        // the two selections is wrong for any given model.
-        super::check_language_request(self, &options.language)?;
+    fn split_policy(&self) -> SplitPolicy {
+        self.engine.split_policy()
+    }
 
+    fn decode(
+        &mut self,
+        samples: &[f32],
+        language: &LanguageSelection,
+    ) -> Result<String, AsrError> {
         self.load()?;
-        let chunking = self.engine.chunking();
         let model = self.model.as_deref_mut().ok_or(AsrError::ModelNotInstalled)?;
 
-        let audio_duration = audio.duration();
-        let started = Instant::now();
-        let transcribe_options = Self::transcribe_options(&options.language);
-
-        let split_into_chunks = audio_duration.as_secs_f64() > chunking.threshold_secs;
-        let result = if split_into_chunks {
-            let mut chunker = EnergyAdaptiveChunked::new(
-                EnergyAdaptiveConfig {
-                    target_chunk_secs: chunking.target_secs,
-                    search_window_secs: chunking.search_secs,
-                    ..Default::default()
-                },
-                transcribe_options,
-            );
-            chunker.transcribe(model, &audio.samples)
-        } else {
-            model.transcribe(&audio.samples, &transcribe_options)
-        };
-
-        let result = result.map_err(|e| {
-            tracing::warn!(error = %e, "transcription failed");
-            AsrError::Transcription(e.to_string())
-        })?;
-
-        Ok(Transcription {
-            text: tidy_punctuation(result.text.trim()),
-            // `transcribe-rs` does not report which language it detected, so
-            // claiming one would be a guess. When the user pinned one we do
-            // know, and saying so costs nothing.
-            language: match &options.language {
-                LanguageSelection::Fixed(code) => {
-                    self.languages.iter().find(|l| l.code == *code).cloned()
-                }
-                LanguageSelection::Auto => None,
-            },
-            duration: started.elapsed(),
-            audio_duration,
-            chunked: split_into_chunks,
-        })
+        let result = model
+            .transcribe(samples, &Self::transcribe_options(language))
+            .map_err(|e| {
+                tracing::warn!(error = %e, "transcription failed");
+                AsrError::Transcription(e.to_string())
+            })?;
+        Ok(tidy_punctuation(result.text.trim()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::asr::{AudioBuffer, TranscriptionOptions};
 
     fn parakeet(dir: PathBuf) -> OnnxRecognizer {
         OnnxRecognizer::new(
@@ -430,16 +398,15 @@ mod tests {
     // Asserting on constants is the point here: these are tuning values, and
     // the test exists so that editing one past a measured boundary fails.
     #[test]
-    fn the_chunking_threshold_sits_above_the_length_that_decoded_cleanly() {
+    fn no_piece_is_longer_than_the_length_that_decoded_cleanly() {
         // Decision 0001: 15 s decoded fine on its own, 20 s and 29 s did not.
-        // The threshold must not be so high that a known-bad length slips
-        // through as a single pass.
-        const {
-            assert!(Chunking::PARAKEET.threshold_secs >= 15.0);
-            assert!(Chunking::PARAKEET.threshold_secs < 20.0);
+        // The forced cut is the longest piece any decode sees, so it must not
+        // let a known-bad length through as a single pass.
+        for policy in [policy::PARAKEET, policy::CANARY] {
+            let longest = policy.force_target_secs + policy.force_search_secs;
+            assert!(longest >= 15.0);
+            assert!(longest < 20.0);
+            assert!(policy.min_piece_secs < policy.force_target_secs - policy.force_search_secs);
         }
-
-        assert!(f64::from(Chunking::PARAKEET.target_secs) <= Chunking::PARAKEET.threshold_secs);
-        assert!(f64::from(Chunking::CANARY.target_secs) <= Chunking::CANARY.threshold_secs);
     }
 }

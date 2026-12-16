@@ -138,8 +138,7 @@ mod tests {
         let built = build(Styling::SemiFormal, "the build is broken");
         let user = built
             .rsplit_once("<|im_start|>user\n")
-            .map(|(_, rest)| rest)
-            .unwrap_or_default();
+            .map_or("", |(_, rest)| rest);
         assert!(user.starts_with("[Styling:"), "control line must come first: {user}");
         assert!(
             user.contains("the build is broken<|im_end|>"),
