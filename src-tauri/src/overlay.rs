@@ -40,6 +40,13 @@ const BUSY_SIZE: LogicalSize<f64> = LogicalSize::new(224.0, 60.0);
 /// where to fix the problem, so it needs room to wrap.
 const ERROR_SIZE: LogicalSize<f64> = LogicalSize::new(380.0, 92.0);
 
+/// Size while dictating with the live preview on (decision 0014): the status
+/// line, then three lines of what is being said.
+///
+/// Taller than the error box on purpose. The webview tells the two layouts
+/// apart by height alone, so it needs no other signal to switch.
+const PREVIEW_SIZE: LogicalSize<f64> = LogicalSize::new(440.0, 132.0);
+
 /// How long a failure stays on screen before it fades out on its own.
 const ERROR_DISMISS: Duration = Duration::from_secs(4);
 
@@ -129,6 +136,24 @@ const fn wants_overlay(state: AppState, enabled: bool) -> bool {
         )
 }
 
+/// How big the window is in `state`.
+///
+/// The preview size covers the whole run, not just the recording: the text
+/// stays up while the last phrase is decoded and pasted, rather than the box
+/// shrinking back for the second that takes. Growing once, at the start, also
+/// keeps it from jumping about as text arrives.
+const fn size_for(state: AppState, preview: bool) -> LogicalSize<f64> {
+    match state {
+        AppState::Error => ERROR_SIZE,
+        AppState::Recording | AppState::Transcribing | AppState::Refining | AppState::Inserting
+            if preview =>
+        {
+            PREVIEW_SIZE
+        }
+        _ => BUSY_SIZE,
+    }
+}
+
 /// Top-left corner for a window of `size` anchored inside `work_area`.
 ///
 /// `work_area` already excludes the menu bar, the Dock and the taskbar, so the
@@ -171,9 +196,9 @@ fn place(
 pub fn apply(app: &AppHandle, ctx: &crate::AppContext, snapshot: &StateSnapshot) {
     // A poisoned lock must not leave the user with no feedback at all, so the
     // overlay defaults to on with the default anchor.
-    let (enabled, anchor) = ctx.settings.lock().map_or_else(
-        |_| (true, OverlayAnchor::default()),
-        |s| (s.show_overlay, s.overlay_anchor),
+    let (enabled, anchor, preview) = ctx.settings.lock().map_or_else(
+        |_| (true, OverlayAnchor::default(), false),
+        |s| (s.show_overlay, s.overlay_anchor, s.live_preview),
     );
 
     // Claimed before anything is scheduled, so a pending error timer is stale
@@ -182,6 +207,7 @@ pub fn apply(app: &AppHandle, ctx: &crate::AppContext, snapshot: &StateSnapshot)
 
     let show = wants_overlay(snapshot.state, enabled);
     let is_error = snapshot.state == AppState::Error;
+    let size = size_for(snapshot.state, preview);
 
     let handle = app.clone();
     if let Err(e) = app.run_on_main_thread(move || {
@@ -197,7 +223,6 @@ pub fn apply(app: &AppHandle, ctx: &crate::AppContext, snapshot: &StateSnapshot)
             return;
         }
 
-        let size = if is_error { ERROR_SIZE } else { BUSY_SIZE };
         if let Err(e) = window.set_size(size) {
             tracing::warn!(error = %e, "could not size the overlay");
         }
@@ -296,6 +321,31 @@ mod tests {
 
     fn pill() -> PhysicalSize<u32> {
         PhysicalSize::new(400, 88)
+    }
+
+    #[test]
+    fn the_preview_box_is_used_for_the_whole_run_and_only_with_the_preview_on() {
+        for state in [
+            AppState::Recording,
+            AppState::Transcribing,
+            AppState::Refining,
+            AppState::Inserting,
+        ] {
+            assert_eq!(size_for(state, true), PREVIEW_SIZE, "{state:?}");
+            assert_eq!(size_for(state, false), BUSY_SIZE, "{state:?}");
+        }
+        // A failure is a sentence to read, whatever the preview setting.
+        assert_eq!(size_for(AppState::Error, true), ERROR_SIZE);
+    }
+
+    #[test]
+    fn the_webview_can_tell_the_preview_from_an_error_by_height_alone() {
+        // `src/overlay/` switches layout on a `min-height` media query rather
+        // than being told which box it is in.
+        const {
+            assert!(PREVIEW_SIZE.height > ERROR_SIZE.height + 20.0);
+            assert!(ERROR_SIZE.height > BUSY_SIZE.height);
+        }
     }
 
     #[test]

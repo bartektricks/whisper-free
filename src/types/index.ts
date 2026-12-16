@@ -57,6 +57,14 @@ export type RefineStyling =
   | "semi_formal"
   | "formal";
 
+/** Mirrors `live::LiveTranscript`. Sent to the overlay window only. */
+export interface LiveTranscript {
+  /** The finished pieces. They will not change. */
+  settled: string;
+  /** A rough decode of the piece still being spoken. Never pasted. */
+  tentative: string;
+}
+
 /** Mirrors `history::HistoryEntry`. */
 export interface HistoryEntry {
   id: number;
@@ -76,6 +84,7 @@ export interface Settings {
   start_at_login: boolean;
   show_overlay: boolean;
   overlay_anchor: OverlayAnchor;
+  live_preview: boolean;
   mute_while_recording: boolean;
   refine_enabled: boolean;
   refine_model_id: string;

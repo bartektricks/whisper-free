@@ -5,8 +5,12 @@
 //! lives behind `SpeechRecognizer` and must not leak past it.
 
 pub mod onnx;
+pub mod segment;
+pub mod stream;
 pub mod types;
 
+pub use segment::SplitPolicy;
+pub use stream::Stream;
 pub use types::{
     AudioBuffer, Capability, Language, LanguageSelection, Transcription, TranscriptionOptions,
 };
@@ -63,9 +67,29 @@ pub trait SpeechRecognizer: Send {
 
     fn is_loaded(&self) -> bool;
 
+    /// How long a piece of a recording this model may be handed, and where
+    /// one may be cut. Engine-owned numbers (decision 0014).
+    fn split_policy(&self) -> SplitPolicy;
+
+    /// Decode one piece of 16 kHz audio in a single pass, loading the model
+    /// first if need be.
+    ///
+    /// The piece is never longer than [`SplitPolicy::max_piece`]: everything
+    /// that calls this goes through [`stream`], which cuts first. Callers
+    /// outside `asr/` want [`transcribe`](Self::transcribe) or a stream.
+    ///
+    /// # Errors
+    ///
+    /// [`AsrError::ModelNotInstalled`] or [`AsrError::ModelLoad`] when the
+    /// model cannot be loaded, or [`AsrError::Transcription`] when inference
+    /// fails.
+    fn decode(&mut self, samples: &[f32], language: &LanguageSelection)
+        -> Result<String, AsrError>;
+
     /// Transcribe a complete audio buffer.
     ///
-    /// Loads the model first if it is not already loaded. May return a
+    /// The same path as decoding while recording, fed everything at once, so
+    /// a recording is cut and decoded identically either way. May return a
     /// transcription whose text is empty — callers must check
     /// [`Transcription::is_empty`] rather than assuming success means text.
     ///
@@ -78,7 +102,57 @@ pub trait SpeechRecognizer: Send {
         &mut self,
         audio: &AudioBuffer,
         options: &TranscriptionOptions,
-    ) -> Result<Transcription, AsrError>;
+    ) -> Result<Transcription, AsrError> {
+        let stream = self.start_stream(options)?;
+        self.finish_stream(stream, audio)
+    }
+
+    /// Begin decoding a recording that is still being made.
+    ///
+    /// # Errors
+    ///
+    /// One of the `Unsupported*` variants when `options` asks for something
+    /// this model cannot do, before any audio is involved.
+    fn start_stream(&self, options: &TranscriptionOptions) -> Result<Stream, AsrError> {
+        stream::start(self, options)
+    }
+
+    /// Hand a stream more audio, decoding any piece that is now finished, and
+    /// return the text of those pieces. Usually nothing is finished and this
+    /// only appends.
+    ///
+    /// # Errors
+    ///
+    /// When decoding fails, or `stream` was started under another model. The
+    /// stream is spent after an error.
+    fn feed(&mut self, stream: &mut Stream, samples: &[f32]) -> Result<Vec<String>, AsrError> {
+        stream::feed(self, stream, samples)
+    }
+
+    /// A rough decode of the piece the stream has not finished yet, for
+    /// showing while the user talks. Settles nothing.
+    ///
+    /// # Errors
+    ///
+    /// When decoding fails, or `stream` was started under another model.
+    fn preview(&mut self, stream: &Stream) -> Result<String, AsrError> {
+        stream::preview(self, stream)
+    }
+
+    /// Decode what remains of `recording` and return the transcription of the
+    /// whole of it.
+    ///
+    /// # Errors
+    ///
+    /// When decoding fails, or `stream` was started under another model or
+    /// fed from another recording.
+    fn finish_stream(
+        &mut self,
+        stream: Stream,
+        recording: &AudioBuffer,
+    ) -> Result<Transcription, AsrError> {
+        stream::finish(self, stream, recording)
+    }
 
     /// Ask an in-flight `transcribe` to stop early.
     ///
@@ -97,8 +171,8 @@ pub trait SpeechRecognizer: Send {
 /// [`AsrError::UnsupportedCapability`] when the recogniser cannot detect or
 /// cannot be pinned, and [`AsrError::UnsupportedLanguage`] when it can be
 /// pinned but not to the requested language.
-pub fn check_language_request(
-    recognizer: &dyn SpeechRecognizer,
+pub fn check_language_request<R: SpeechRecognizer + ?Sized>(
+    recognizer: &R,
     selection: &LanguageSelection,
 ) -> Result<(), AsrError> {
     match selection {
@@ -131,7 +205,6 @@ pub fn check_language_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     struct FakeRecognizer {
         languages: Vec<Language>,
@@ -158,18 +231,19 @@ mod tests {
         fn is_loaded(&self) -> bool {
             true
         }
-        fn transcribe(
-            &mut self,
-            _audio: &AudioBuffer,
-            _options: &TranscriptionOptions,
-        ) -> Result<Transcription, AsrError> {
-            Ok(Transcription {
-                text: String::new(),
-                language: None,
-                duration: Duration::ZERO,
-                audio_duration: Duration::ZERO,
-                chunked: false,
-            })
+        fn split_policy(&self) -> SplitPolicy {
+            SplitPolicy {
+                min_piece_secs: 4.0,
+                pause_secs: 0.3,
+                resume_secs: 0.15,
+                quiet_dbfs: -40.0,
+                below_speech_db: 20.0,
+                force_target_secs: 15.0,
+                force_search_secs: 3.0,
+            }
+        }
+        fn decode(&mut self, _: &[f32], _: &LanguageSelection) -> Result<String, AsrError> {
+            Ok(String::new())
         }
     }
 

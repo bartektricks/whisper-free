@@ -76,6 +76,14 @@ pub struct Settings {
     /// app that gives no sign it is recording reads as a broken hotkey.
     pub show_overlay: bool,
     pub overlay_anchor: OverlayAnchor,
+    /// Show what is being said in the overlay while recording (decision 0014).
+    ///
+    /// **Off by default, and it should stay that way.** It puts the user's
+    /// words on screen, where anyone nearby can read them, and it keeps the
+    /// processor busy decoding the unfinished phrase again about once a
+    /// second. The faster finish does not depend on it: a recording is decoded
+    /// in pieces while it is made either way.
+    pub live_preview: bool,
     /// Silence the rest of the machine while the microphone is open
     /// (decision 0009).
     ///
@@ -170,6 +178,7 @@ impl Default for Settings {
             start_at_login: false,
             show_overlay: true,
             overlay_anchor: OverlayAnchor::default(),
+            live_preview: false,
             mute_while_recording: true,
             refine_enabled: false,
             refine_model_id: DEFAULT_REFINE_MODEL_ID.to_string(),
@@ -296,6 +305,18 @@ mod tests {
         let s = Settings::default();
         assert!(s.show_overlay);
         assert_eq!(s.overlay_anchor, OverlayAnchor::BottomCentre);
+    }
+
+    /// Showing someone's words on screen as they speak is chosen, never
+    /// inherited, including by an install whose file predates the setting.
+    #[test]
+    fn the_live_preview_is_off_unless_switched_on() {
+        assert!(!Settings::default().live_preview);
+
+        let dir = temp_dir("pre-live-preview");
+        let path = settings_path(&dir);
+        std::fs::write(&path, r#"{"show_overlay":true}"#).unwrap();
+        assert!(!Settings::load(&path).live_preview);
     }
 
     /// A settings file written before the overlay existed must not silently

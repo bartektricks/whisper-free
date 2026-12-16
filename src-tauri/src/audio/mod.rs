@@ -1,14 +1,16 @@
 //! Microphone capture (plan §9).
 //!
-//! Audio is held in memory and never written to disk. Recording is
-//! record -> stop -> transcribe; there is no streaming path in v1 (§23.8).
+//! Audio is held in memory and never written to disk. It is converted to the
+//! ASR contract as it arrives, so a take still being recorded can already be
+//! read and decoded in pieces (decision 0014); `stop` hands back the whole of
+//! it, the same samples, for whatever was not decoded yet.
 
 pub mod capture;
 pub mod resample;
 
 use serde::{Deserialize, Serialize};
 
-pub use capture::AudioEngine;
+pub use capture::{AudioEngine, TakeId};
 
 /// The sample rate the ASR layer expects, fixed by decision 0001.
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;

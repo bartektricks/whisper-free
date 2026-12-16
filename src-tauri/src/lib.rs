@@ -32,6 +32,7 @@ pub mod dictation;
 pub mod dictionary;
 pub mod history;
 pub mod hotkey;
+pub mod live;
 pub mod logging;
 pub mod models;
 pub mod mute;
@@ -78,7 +79,14 @@ pub struct AppContext {
     /// hotkey handler's thread.
     pub mute: mute::MuteEngine,
     /// The loaded speech model, absent until one is installed and loaded.
+    ///
+    /// Held for one decode at a time, by the `dictation` thread or by the
+    /// `live` thread of the take being recorded, so it can be held for most of
+    /// a second. Never wait on it from the hotkey handler.
     pub recognizer: Mutex<Option<Box<dyn asr::SpeechRecognizer>>>,
+    /// The thread decoding the current take while it is recorded, if any
+    /// (decision 0014). Taken by whatever ends the take.
+    pub live: Mutex<Option<live::Feeder>>,
     /// The loaded refinement model. Absent whenever the feature is switched
     /// off, which is the default — it is loaded on demand and dropped again
     /// when the setting is turned off, because it is the second model resident
@@ -598,6 +606,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         audio: audio::AudioEngine::spawn(),
         mute: mute::MuteEngine::spawn(),
         recognizer: Mutex::new(None),
+        live: Mutex::new(None),
         refiner: Mutex::new(None),
         refiner_last_used: Mutex::new(None),
         hotkeys: Box::new(hotkey::TauriGlobalHotkeys::new(app.handle().clone())),

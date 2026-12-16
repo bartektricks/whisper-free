@@ -11,6 +11,7 @@ const DEFAULTS: Settings = {
   start_at_login: false,
   show_overlay: true,
   overlay_anchor: "bottom_centre",
+  live_preview: false,
   mute_while_recording: true,
   refine_enabled: false,
   refine_model_id: "s1-mini",

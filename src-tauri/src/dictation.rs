@@ -4,10 +4,15 @@
 //! owns the state, but nothing about how any individual step works.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::TryLockError;
+use std::time::Instant;
 
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::asr::{AsrError, LanguageSelection, TranscriptionOptions};
+use crate::asr::{
+    AsrError, AudioBuffer, LanguageSelection, SpeechRecognizer, Stream, Transcription,
+    TranscriptionOptions,
+};
 use crate::hotkey::chord::{classify, ChordStep};
 use crate::hotkey::{decide, HotkeyAction, HotkeyEvent, Shortcut, CHORD_TIMEOUT};
 use crate::refine;
@@ -104,6 +109,7 @@ fn trigger(app: &AppHandle, ctx: &AppContext, event: HotkeyEvent) {
             if let Err(e) = spawned {
                 tracing::error!(error = %e, "could not start the dictation thread");
                 let _ = ctx.audio.cancel();
+                drop(take_feeder(ctx));
                 off_handler(app, "cancel-release", release_cancel_key);
                 release_finish(&ctx.finishing);
                 fail_app_state(app, "Could not finish the recording. Please try again.");
@@ -370,6 +376,11 @@ fn release_cancel_key(ctx: &AppContext) {
 fn cancel(app: &AppHandle, ctx: &AppContext) {
     ctx.cancelled.store(true, Ordering::Release);
 
+    // Stop decoding the take as it is recorded. Dropped, not joined: a piece
+    // may be mid-decode and this is the hotkey handler's thread. The `live`
+    // thread finishes that piece and exits on its own.
+    drop(take_feeder(ctx));
+
     // Refinement is the one interruptible stage, so tell it directly rather
     // than making the user wait out a generation they have already abandoned.
     // Cheap and harmless when nothing is running: the flag is reset at the
@@ -411,7 +422,17 @@ fn begin(app: &AppHandle, ctx: &AppContext) {
     // Test the actual precondition — a loaded recogniser — rather than the
     // state. After a previous failure the state is `Error`, which would make a
     // state-based check miss a genuinely missing model.
-    let has_model = ctx.recognizer.lock().is_ok_and(|r| r.is_some());
+    //
+    // Without waiting for the lock, because this is the hotkey handler and on
+    // macOS that is the main thread. A decode holds it for most of a second:
+    // the previous take's, still finishing a piece after Escape, or the
+    // dictation thread's, which the busy check below turns away anyway.
+    // Either way the lock is held because there is a recogniser in it.
+    let has_model = match ctx.recognizer.try_lock() {
+        Ok(recognizer) => recognizer.is_some(),
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Poisoned(_)) => false,
+    };
     if !has_model {
         // Recording audio we have no way to transcribe would waste the user's
         // breath, so refuse early and say where to fix it.
@@ -444,20 +465,56 @@ fn begin(app: &AppHandle, ctx: &AppContext) {
         .ok()
         .and_then(|s| s.input_device.clone());
 
-    if let Err(e) = ctx.audio.start(device) {
-        tracing::warn!(event = "recording_start_failed", error = %e);
-        fail_app_state(app, e.user_message());
-        return;
-    }
+    let take = match ctx.audio.start(device) {
+        Ok(take) => take,
+        Err(e) => {
+            tracing::warn!(event = "recording_start_failed", error = %e);
+            fail_app_state(app, e.user_message());
+            return;
+        }
+    };
 
     // Fresh run, so any Escape from the previous one is history.
     ctx.cancelled.store(false, Ordering::Release);
     arm_cancel_key(app);
+    start_feeder(app, ctx, take);
 
     set_app_state(app, AppState::Recording);
 }
 
+/// Start decoding `take` while it is being recorded (decision 0014).
+///
+/// Spawning only, so it is safe on the hotkey handler's thread.
+fn start_feeder(app: &AppHandle, ctx: &AppContext, take: crate::audio::TakeId) {
+    let Ok(settings) = ctx.settings.lock() else {
+        return; // the pipeline decodes the recording whole after release
+    };
+    let options = TranscriptionOptions {
+        language: settings.language.clone(),
+    };
+    // The preview is drawn in the overlay, so with the overlay off there is
+    // nowhere to draw it, and no reason to pay for the rough decodes.
+    let preview = settings.live_preview && settings.show_overlay;
+    drop(settings);
+
+    let feeder = crate::live::start(app, take, options, preview);
+    if let Ok(mut slot) = ctx.live.lock() {
+        // Anything still here belongs to a take that ended without anyone
+        // collecting it. Replacing it drops it, which stops it.
+        *slot = feeder;
+    }
+}
+
+/// Take the current take's `live` thread out of the context, if it has one.
+fn take_feeder(ctx: &AppContext) -> Option<crate::live::Feeder> {
+    ctx.live.lock().ok().and_then(|mut slot| slot.take())
+}
+
 fn finish(app: &AppHandle, ctx: &AppContext) {
+    // Taken first, so that every early return below stops it as well:
+    // dropping a feeder is how it is told to stop.
+    let feeder = take_feeder(ctx);
+
     // Escape landed between the hotkey and this thread starting. The audio is
     // already discarded, so there is nothing left to do.
     if is_cancelled(ctx) {
@@ -466,6 +523,12 @@ fn finish(app: &AppHandle, ctx: &AppContext) {
         return;
     }
 
+    // The wait the user feels runs from here: they have let go.
+    let released = Instant::now();
+
+    // The microphone closes before anything waits on the `live` thread, so
+    // the recording ends, and the rest of the machine's sound comes back, at
+    // the moment of release rather than after a piece finishes decoding.
     let audio = match ctx.audio.stop() {
         Ok(audio) => audio,
         Err(e) => {
@@ -497,6 +560,15 @@ fn finish(app: &AppHandle, ctx: &AppContext) {
             .unwrap_or_default(),
     };
 
+    // Waits for a piece already being decoded, if there is one: work that
+    // would otherwise have to start from scratch now. A stream begun under a
+    // language the user has since changed is abandoned, because the
+    // recording should be read the way the settings now say.
+    let stream = feeder
+        .and_then(crate::live::Feeder::finish)
+        .filter(|stream| *stream.language() == options.language);
+    let decoded_live = stream.is_some();
+
     let transcription = {
         let Ok(mut guard) = ctx.recognizer.lock() else {
             fail_app_state(
@@ -507,7 +579,7 @@ fn finish(app: &AppHandle, ctx: &AppContext) {
         };
 
         guard.as_mut().map_or(Err(AsrError::ModelNotInstalled), |r| {
-            r.transcribe(&audio, &options)
+            decode_recording(r.as_mut(), stream, &audio, &options)
         })
     };
 
@@ -521,12 +593,16 @@ fn finish(app: &AppHandle, ctx: &AppContext) {
     };
 
     // Durations and rates only — never the transcribed text (plan §18).
+    // `wait_ms` is the one the user feels: from letting go to having text.
     tracing::info!(
         event = "transcription_completed",
         audio_ms = crate::millis(transcription.audio_duration),
         inference_ms = crate::millis(transcription.duration),
+        finish_ms = crate::millis(transcription.finish_duration),
+        wait_ms = crate::millis(released.elapsed()),
         real_time_factor = transcription.real_time_factor(),
-        chunked = transcription.chunked,
+        pieces = transcription.pieces,
+        live = decoded_live,
         chars = transcription.text.chars().count()
     );
 
@@ -577,6 +653,27 @@ fn finish(app: &AppHandle, ctx: &AppContext) {
     );
 
     insert(app, ctx, &final_text);
+}
+
+/// Finish the stream the `live` thread built, or decode the recording whole.
+///
+/// Decoding while recording is advisory: when there is no stream, or it
+/// cannot be finished, the recording is decoded from the start exactly as it
+/// was before decision 0014. Slower, but nothing the user said is lost,
+/// because the stream never held the only copy of anything.
+fn decode_recording(
+    recognizer: &mut dyn SpeechRecognizer,
+    stream: Option<Stream>,
+    audio: &AudioBuffer,
+    options: &TranscriptionOptions,
+) -> Result<Transcription, AsrError> {
+    let Some(stream) = stream else {
+        return recognizer.transcribe(audio, options);
+    };
+    recognizer.finish_stream(stream, audio).or_else(|e| {
+        tracing::warn!(event = "live_decoding_abandoned", error = %e);
+        recognizer.transcribe(audio, options)
+    })
 }
 
 /// The last step: text into whoever has focus, and back to Ready.

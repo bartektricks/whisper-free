@@ -67,12 +67,16 @@ pub struct Transcription {
     pub duration: Duration,
     /// Length of the audio that was transcribed, for real-time-factor logging.
     pub audio_duration: Duration,
-    /// Whether the audio was decoded in one pass or split into chunks.
+    /// How many pieces the audio was decoded in; 1 is a single pass.
     ///
     /// Logged rather than acted on. When a long dictation comes back short,
-    /// the first question is which decode path produced it, and inferring that
-    /// from the duration means knowing a threshold that belongs to the engine.
-    pub chunked: bool,
+    /// the first question is how it was cut, and inferring that from the
+    /// duration means knowing a policy that belongs to the engine.
+    pub pieces: usize,
+    /// How much of the work was left once the recording was handed over: the
+    /// wait the user actually feels. Everything else in `duration` happened
+    /// while they were still talking (decision 0014).
+    pub finish_duration: Duration,
 }
 
 impl Transcription {
@@ -158,7 +162,8 @@ mod tests {
             language: None,
             duration: Duration::from_millis(500),
             audio_duration: Duration::from_secs(10),
-            chunked: false,
+            pieces: 1,
+            finish_duration: Duration::ZERO,
         };
         assert!((t.real_time_factor() - 0.05).abs() < f64::EPSILON);
     }
@@ -170,7 +175,8 @@ mod tests {
             language: None,
             duration: Duration::from_millis(1),
             audio_duration: Duration::from_secs(1),
-            chunked: false,
+            pieces: 1,
+            finish_duration: Duration::ZERO,
         };
         assert!(t.is_empty());
     }

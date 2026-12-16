@@ -1,5 +1,6 @@
 <script lang="ts">
   import { appState, stateLabel } from "../stores/appState";
+  import { liveTranscript } from "./liveTranscript";
 
   /**
    * The window is shown and hidden by Rust (`overlay::apply`), so this
@@ -13,20 +14,35 @@
   const isListening = $derived($appState.state === "recording");
 
   const BARS = [0, 1, 2, 3];
+
+  /**
+   * The live preview (decision 0014). Always rendered and hidden by CSS unless
+   * the window is the preview's height: Rust sizes the window from the
+   * setting, so the height is the one signal that cannot disagree with it.
+   */
+  const settled = $derived($liveTranscript.settled);
+  const tentative = $derived($liveTranscript.tentative);
+  const gap = $derived(settled && tentative ? " " : "");
 </script>
 
 {#key $appState.state}
   <div class="pill" class:error={isError} class:listening={isListening}>
-    {#if isError}
-      <span class="glyph" aria-hidden="true">⚠</span>
-    {:else}
-      <span class="bars" aria-hidden="true">
-        {#each BARS as bar (bar)}
-          <span class="bar" style="--bar: {bar}"></span>
-        {/each}
-      </span>
+    <div class="status">
+      {#if isError}
+        <span class="glyph" aria-hidden="true">⚠</span>
+      {:else}
+        <span class="bars" aria-hidden="true">
+          {#each BARS as bar (bar)}
+            <span class="bar" style="--bar: {bar}"></span>
+          {/each}
+        </span>
+      {/if}
+      <span class="label">{stateLabel($appState)}</span>
+    </div>
+    {#if !isError}
+      <!-- One line of markup: whitespace between these spans would be drawn. -->
+      <p class="transcript"><span><span class="settled">{settled}</span>{gap}<span class="tentative">{tentative}</span></span></p>
     {/if}
-    <span class="label">{stateLabel($appState)}</span>
   </div>
 {/key}
 
@@ -55,6 +71,14 @@
     align-items: center;
   }
 
+  .status {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 1;
+    min-width: 0;
+  }
+
   .label {
     flex: 1;
     min-width: 0;
@@ -72,6 +96,59 @@
   .pill.error .label {
     font-size: 12px;
     color: var(--err);
+  }
+
+  .transcript {
+    display: none;
+  }
+
+  /*
+   * The preview's height (`PREVIEW_SIZE` in overlay.rs, 132 logical pixels):
+   * the status line on top, and below it as much of what was said as fits,
+   * newest at the bottom and the oldest fading off the top.
+   */
+  @media (min-height: 120px) {
+    .pill {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 6px;
+      padding: 10px 16px 12px;
+      border-radius: 14px;
+    }
+
+    /* Grows once, when the recording starts, and then holds still: replaying
+       the entrance on every later state would flash the text it is showing. */
+    .pill:not(.listening) {
+      animation: none;
+    }
+
+    .status {
+      flex: none;
+    }
+
+    .transcript {
+      display: flex;
+      flex-direction: column;
+      /* Text taller than the box overflows off the top, so the newest words
+         are always the ones in view. */
+      justify-content: flex-end;
+      flex: 1;
+      min-height: 0;
+      margin: 0;
+      overflow: hidden;
+      font-size: 13px;
+      line-height: 1.4;
+      mask-image: linear-gradient(to bottom, transparent 0, #000 16px);
+    }
+
+    .settled {
+      color: var(--pill-text);
+    }
+
+    /* Rough, and replaced when the phrase is finished: shown, never pasted. */
+    .tentative {
+      color: var(--pill-dim);
+    }
   }
 
   .glyph {
