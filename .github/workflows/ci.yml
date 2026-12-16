@@ -33,7 +33,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        # macos-15 rather than macos-latest: in December 2026 `latest` meant
+        # macos-26, whose arm64 pool was short enough that jobs were cancelled
+        # after 15 minutes without ever getting a runner. Capacity is per image.
+        os: [macos-15, windows-latest]
     steps:
       - uses: actions/checkout@v7
 

@@ -97,7 +97,8 @@ jobs:
             fi
           fi
 
-          mac='{"platform":"macos-latest","target":"aarch64-apple-darwin"}'
+          # macos-15, not macos-latest, for the runner shortage described in ci.yml.
+          mac='{"platform":"macos-15","target":"aarch64-apple-darwin"}'
           win='{"platform":"windows-latest","target":"x86_64-pc-windows-msvc"}'
           case "$IN_PLATFORMS" in
             "macOS only")   matrix="{\"include\":[$mac]}" ;;
