@@ -50,6 +50,13 @@
         <div class="actions">
           {#if active}
             <button type="button" onclick={() => models.cancel(model.id)}>Cancel</button>
+          {:else if model.installed && model.update_available}
+            <!-- The download command stages an update beside the copy in use,
+                 so the model keeps working until the new files are verified. -->
+            <button type="button" class="primary" onclick={() => models.download(model.id)}>
+              Update
+            </button>
+            <button type="button" onclick={() => models.remove(model.id)}>Remove</button>
           {:else if model.installed}
             <span class="installed">Downloaded</span>
             <button type="button" onclick={() => models.remove(model.id)}>Remove</button>
@@ -62,6 +69,13 @@
       </div>
 
       <p class="description">{model.description}</p>
+
+      {#if model.installed && model.update_available && !active}
+        <p class="update">
+          Update available: {model.update_note} {formatBytes(model.update_bytes)} to download,
+          and the current version keeps working until it is done.
+        </p>
+      {/if}
 
       {#if active}
         {@const fraction =
@@ -198,6 +212,12 @@
     height: 100%;
     background: var(--accent);
     transition: width 0.2s linear;
+  }
+
+  .update {
+    margin: 8px 0 0;
+    font-size: 12px;
+    color: var(--text);
   }
 
   .error {

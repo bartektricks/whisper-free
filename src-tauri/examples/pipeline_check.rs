@@ -126,6 +126,9 @@ fn read_wav(path: &PathBuf) -> Result<AudioBuffer, String> {
 
 struct Args {
     files: Vec<PathBuf>,
+    /// Load the model from here instead of installing it, so an export can
+    /// be measured before its digests are pinned.
+    dir: Option<PathBuf>,
     model_id: String,
     language: Option<String>,
     live: bool,
@@ -193,6 +196,7 @@ impl SpeechRecognizer for Tuned {
 fn parse_args() -> Args {
     let mut args = Args {
         files: Vec::new(),
+        dir: None,
         model_id: "parakeet-tdt-0.6b-v3".to_string(),
         language: None,
         live: false,
@@ -212,6 +216,7 @@ fn parse_args() -> Args {
         match arg.as_str() {
             "--model" => args.model_id = raw.next().unwrap_or_default(),
             "--language" => args.language = raw.next(),
+            "--dir" => args.dir = raw.next().map(PathBuf::from),
             "--live" => args.live = true,
             "--min-piece" => args.policy.min_piece = number(&mut raw, &arg),
             "--pause" => args.policy.pause = number(&mut raw, &arg),
@@ -224,7 +229,7 @@ fn parse_args() -> Args {
 
     if args.files.is_empty() {
         eprintln!(
-            "usage: pipeline_check [--model <id>] [--language <code>] [--live]\n       \
+            "usage: pipeline_check [--model <id>] [--language <code>] [--live] [--dir <path>]\n       \
              [--min-piece <s>] [--pause <s>] [--resume <s>] [--quiet-db <dB>]\n       \
              [--below-speech-db <dB>] <file.wav>..."
         );
@@ -238,15 +243,24 @@ fn parse_args() -> Args {
 }
 
 fn install_if_missing(store: &ModelStore, descriptor: &whisper_free_lib::models::ModelDescriptor) {
-    if store.is_installed(descriptor) {
+    // An earlier set is updated here rather than measured: an example run is
+    // for the files the app would download today.
+    if store.installed_revision(descriptor) == Some(whisper_free_lib::models::Revision::Current) {
         println!("Model already installed.\n");
         return;
     }
 
+    let missing = if store.is_installed(descriptor) {
+        store.update_bytes(descriptor)
+    } else {
+        descriptor
+            .total_bytes()
+            .saturating_sub(store.bytes_on_disk(descriptor))
+    };
     println!(
-        "Installing {} ({:.0} MB missing)...",
+        "Installing {} ({:.0} MB to download)...",
         descriptor.name,
-        (descriptor.total_bytes() - store.bytes_on_disk(descriptor)) as f64 / 1e6
+        missing as f64 / 1e6
     );
     let cancel = download::CancelFlag::new();
     let mut last_pct = -1i64;
@@ -257,6 +271,10 @@ fn install_if_missing(store: &ModelStore, descriptor: &whisper_free_lib::models:
             println!("  {pct:3}%  {}", p.file);
         }
     });
+    let result = result.and_then(|installed| match installed {
+        download::Installed::InPlace => Ok(()),
+        download::Installed::Staged => store.promote_staged(descriptor),
+    });
     match result {
         Ok(()) => println!("Installed and every file verified against its SHA-256.\n"),
         Err(e) => {
@@ -266,9 +284,26 @@ fn install_if_missing(store: &ModelStore, descriptor: &whisper_free_lib::models:
     }
 }
 
+/// `--dir` measures a set of files as they are, which is how two exports
+/// of one model are compared; otherwise the store's copy, installed first.
+fn resolve_model_dir(
+    store: &ModelStore,
+    descriptor: &whisper_free_lib::models::ModelDescriptor,
+    dir: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(dir) = dir {
+        println!("Model directory: {} (not installed or verified)\n", dir.display());
+        return dir;
+    }
+    println!("Model store: {}", store.root().display());
+    install_if_missing(store, descriptor);
+    store.dir_for(descriptor.id)
+}
+
 fn main() {
     let Args {
         files,
+        dir,
         model_id,
         language,
         live,
@@ -289,12 +324,13 @@ fn main() {
     );
     println!("Language: {selection:?}");
 
-    println!("Model store: {}", store.root().display());
-    install_if_missing(&store, descriptor);
+    let model_dir = resolve_model_dir(&store, descriptor, dir);
 
     let engine = match descriptor.engine {
         whisper_free_lib::models::EngineKind::Parakeet => OnnxEngine::Parakeet,
         whisper_free_lib::models::EngineKind::Canary => OnnxEngine::Canary,
+        whisper_free_lib::models::EngineKind::Cohere => OnnxEngine::Cohere,
+        whisper_free_lib::models::EngineKind::Nemotron => OnnxEngine::Nemotron,
         whisper_free_lib::models::EngineKind::RefinerOnnx => {
             eprintln!("{} is a cleanup model and cannot transcribe", descriptor.id);
             std::process::exit(2);
@@ -303,7 +339,7 @@ fn main() {
     let inner = OnnxRecognizer::new(
         descriptor.id,
         engine,
-        store.dir_for(descriptor.id),
+        model_dir,
         descriptor.languages(),
         descriptor.capabilities.to_vec(),
         descriptor.files.iter().map(|f| f.name.to_string()).collect(),

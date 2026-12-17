@@ -159,6 +159,12 @@ export interface ModelInfo {
   capabilities: Capability[];
   installed: boolean;
   bytes_on_disk: number;
+  /** Installed from an earlier set of files, with a newer one to fetch. */
+  update_available: boolean;
+  /** What the update would download. */
+  update_bytes: number;
+  /** What the update improves, in a sentence. */
+  update_note: string;
 }
 
 /** Mirrors `models::download::DownloadProgress`. */

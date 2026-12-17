@@ -77,13 +77,18 @@ against a pinned SHA-256. Pick a model in Settings › Models.
 
 | Model | Size | Language |
 | --- | --- | --- |
-| NVIDIA Parakeet TDT 0.6B v3 (default) | 671 MB | Detects one of 25 European languages by itself |
-| NVIDIA Canary 1B v2 | 1.03 GB | More accurate and slower; you pin the language |
+| NVIDIA Parakeet TDT 0.6B v3 (default) | 667 MB | Detects one of 25 European languages by itself |
+| Cohere Transcribe 2 Nano | 545 MB | The most accurate in our tests; 14 languages, detected or pinned |
+| NVIDIA Canary 1B v2 | 1.03 GB | Slower; you pin the language |
 | NVIDIA Canary 180M Flash | 213 MB | The quickest; English, German or French, pinned |
+| NVIDIA Nemotron 3.5 ASR | 790 MB | 17 languages, including Czech, Russian and Hindi; pinned |
 
 Measured on an M1 Pro, Parakeet transcribes about 23× faster than real time and
 holds ~1.4 GB while loaded. The execution provider is CPU on purpose: CoreML
 measured 2.9× slower and used 4.5× the memory on this graph.
+
+When a better export of a model you have comes out, Settings › Models offers an Update.
+The model you have keeps working until every new file has arrived and been verified.
 
 A Canary model given the wrong language does not fail visibly, it translates into
 the language you pinned, so the app refuses a language the chosen model cannot

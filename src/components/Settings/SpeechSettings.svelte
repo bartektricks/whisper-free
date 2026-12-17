@@ -15,9 +15,9 @@
   );
   const active = $derived(models.find((m) => m.id === $settings.model_id));
 
-  // The two halves of choosing a language, and no model has both: Parakeet
-  // works the language out and refuses to be told, Canary is told and cannot
-  // work it out. The backend normalises the saved selection when the model
+  // The two halves of choosing a language: Parakeet works the language out
+  // and refuses to be told, Canary and Nemotron are told, and Cohere does
+  // either. The backend normalises the saved selection when the model
   // changes, so this only has to render what the chosen model can honour.
   const canDetect = $derived(
     active?.capabilities.includes("language_detection") ?? false,

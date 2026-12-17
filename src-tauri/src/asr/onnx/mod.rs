@@ -1,13 +1,23 @@
-//! The ONNX speech recognisers, via `transcribe-rs` (plan §6, §23.5, §23.7).
+//! The ONNX speech recognisers (plan §6, §23.5, §23.7).
 //!
-//! This is the only file that knows any particular speech model exists.
-//! Everything model-specific stops here: the ONNX layout, quantisation, how
-//! long a piece of audio a model is handed, and the crate's own API. Adding a
-//! model is a `ModelDescriptor` plus, if it is a family we do not run yet, one
-//! [`OnnxEngine`] variant.
+//! This module is the only place that knows any particular speech model
+//! exists. Everything model-specific stops here: the ONNX layout,
+//! quantisation, how long a piece of audio a model is handed, and
+//! `transcribe-rs`'s own API. Adding a model is a `ModelDescriptor` plus, if
+//! it is a family we do not run yet, one [`OnnxEngine`] variant.
+//!
+//! Parakeet and Canary run through `transcribe-rs`. Cohere Transcribe 2 and
+//! Nemotron 3.5 are families it does not have, so each has a file here that
+//! drives `ort` itself and implements the crate's `SpeechModel` for it, which
+//! leaves everything from [`OnnxRecognizer`] outwards unaware of the
+//! difference (decision 0015).
 //!
 //! The Parakeet choices below are justified by measurement in
 //! `docs/decisions/0001-parakeet-inference-runtime.md`.
+
+mod cohere;
+mod features;
+mod nemotron;
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -52,16 +62,29 @@ mod policy {
     /// string even when it plainly contains speech, and that ~15 s pieces
     /// recover it. Measure before shortening its pieces.
     pub const PARAKEET: SplitPolicy = CANARY;
+
+    /// Inherited from Canary, and safe rather than measured (decision 0015).
+    /// Cohere takes up to 35 s in one pass, so the 18 s ceiling never bites;
+    /// pieces of eight seconds and more give it the context Canary needed.
+    pub const COHERE: SplitPolicy = CANARY;
+
+    /// Inherited from Canary. Nemotron streams, so a long piece costs it no
+    /// more per second than a short one, but every piece starts from empty
+    /// caches and the same reasons for pieces of eight seconds apply.
+    pub const NEMOTRON: SplitPolicy = CANARY;
 }
 
-/// Which `transcribe-rs` model a recogniser drives.
+/// Which model family a recogniser drives.
 ///
-/// The variants exist because the two families load differently and disagree
-/// about language, not because anything outside this file cares which is which.
+/// The variants exist because the families load differently and disagree
+/// about language, not because anything outside this module cares which is
+/// which.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnnxEngine {
     Parakeet,
     Canary,
+    Cohere,
+    Nemotron,
 }
 
 impl OnnxEngine {
@@ -69,6 +92,8 @@ impl OnnxEngine {
         match self {
             Self::Parakeet => policy::PARAKEET,
             Self::Canary => policy::CANARY,
+            Self::Cohere => policy::COHERE,
+            Self::Nemotron => policy::NEMOTRON,
         }
     }
 
@@ -82,6 +107,12 @@ impl OnnxEngine {
                 .map(|m| -> Box<dyn SpeechModel> { Box::new(m) })
                 .map_err(load),
             Self::Canary => CanaryModel::load(dir, &Quantization::Int8)
+                .map(|m| -> Box<dyn SpeechModel> { Box::new(m) })
+                .map_err(load),
+            Self::Cohere => cohere::CohereModel::load(dir)
+                .map(|m| -> Box<dyn SpeechModel> { Box::new(m) })
+                .map_err(load),
+            Self::Nemotron => nemotron::NemotronModel::load(dir)
                 .map(|m| -> Box<dyn SpeechModel> { Box::new(m) })
                 .map_err(load),
         }
@@ -402,7 +433,7 @@ mod tests {
         // Decision 0001: 15 s decoded fine on its own, 20 s and 29 s did not.
         // The forced cut is the longest piece any decode sees, so it must not
         // let a known-bad length through as a single pass.
-        for policy in [policy::PARAKEET, policy::CANARY] {
+        for policy in [policy::PARAKEET, policy::CANARY, policy::COHERE, policy::NEMOTRON] {
             let longest = policy.force_target_secs + policy.force_search_secs;
             assert!(longest >= 15.0);
             assert!(longest < 20.0);

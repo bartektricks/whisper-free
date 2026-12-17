@@ -1,6 +1,6 @@
 [package]
 name = "whisper-free"
-version = "0.8.0"
+version = "0.8.1"
 description = "Fully local dictation"
 authors = ["Bartlomiej Ciszewski"]
 edition = "2021"
@@ -61,6 +61,11 @@ ndarray = "0.17"
 tokenizers = { version = "0.23", default-features = false, features = [
     "fancy-regex",
 ] }
+
+# The log-mel front end for Cohere Transcribe 2 and Nemotron 3.5, whose graphs
+# take features rather than audio (decision 0015). Pure Rust, and already in
+# the tree via transcribe-rs.
+rustfft = "6"
 
 # Official plugins. Everything here is driven from Rust, so only the `os`
 # plugin — whose `platform()` is called from Svelte — needs a capability entry.

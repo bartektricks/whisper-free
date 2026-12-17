@@ -431,6 +431,15 @@ pub fn download_model(
                 }
             }
 
+            // An update arrives beside the copy in use, and only becomes the
+            // model once it is moved into place with that copy unloaded.
+            let result = result.and_then(|installed| match installed {
+                crate::models::download::Installed::InPlace => Ok(()),
+                crate::models::download::Installed::Staged => {
+                    crate::finish_model_update(&app_for_thread, descriptor)
+                }
+            });
+
             match result {
                 Ok(()) => {
                     let _ = app_for_thread.emit("model_download_completed", descriptor.id);

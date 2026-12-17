@@ -54,6 +54,12 @@ pub enum EngineKind {
     /// Parakeet rather than a replacement: it must be told which language it
     /// is listening to, and cannot work it out for itself.
     Canary,
+    /// Cohere Transcribe 2, an encoder-decoder that can be told the language
+    /// or left to work it out (decision 0015).
+    Cohere,
+    /// NVIDIA Nemotron 3.5 ASR, a streaming transducer told its language by a
+    /// prompt (decision 0015).
+    Nemotron,
     /// A decoder-only language model behind `refine::onnx` (decision 0005).
     RefinerOnnx,
 }
@@ -89,6 +95,14 @@ pub struct ModelDescriptor {
     /// after fetching the whole file.
     pub base_url: &'static str,
     pub files: &'static [ModelFile],
+    /// Earlier sets of files for this model that still load and still work,
+    /// newest first. A copy an older release downloaded counts as installed
+    /// and is offered an update, rather than vanishing from Settings the day
+    /// the files it pins change. Each must use the same local names as
+    /// `files`, because the engines load by name.
+    pub earlier: &'static [&'static [ModelFile]],
+    /// What `files` improves on `earlier`, in a sentence for Settings.
+    pub update_note: &'static str,
     /// (code, English name) pairs.
     pub languages: &'static [(&'static str, &'static str)],
     pub capabilities: &'static [Capability],
@@ -148,9 +162,44 @@ const PARAKEET_V3_CAPABILITIES: &[Capability] = &[
     Capability::Timestamps,
 ];
 
-/// File names and layout are what `transcribe-rs` expects; digests were
-/// verified against the HuggingFace repository (see decision 0001).
+/// istupakov's December 2026 re-export (decision 0015): the same weights,
+/// quantised again per channel. File names and inputs are unchanged, so
+/// `transcribe-rs` loads it exactly as it loaded the first.
 const PARAKEET_V3_FILES: &[ModelFile] = &[
+    ModelFile {
+        name: "encoder-model.int8.onnx",
+        remote: "encoder-model.int8.onnx",
+        sha256: "e8d4ad9e39f32d3fa75d7b688bd125fb9e4e471f84ef633254d8407982c80642",
+        size_bytes: 636_386_400,
+        base_url: None,
+    },
+    ModelFile {
+        name: "decoder_joint-model.int8.onnx",
+        remote: "decoder_joint-model.int8.onnx",
+        sha256: "f47653b884df8e3ff8fb8153140398c2e3cbc76ef90d1265e2051041e6822c2c",
+        size_bytes: 30_045_854,
+        base_url: None,
+    },
+    ModelFile {
+        name: "nemo128.onnx",
+        remote: "nemo128.onnx",
+        sha256: "52a876971ab68a567d3654ae5790234601146ca2808381204e00fdc5b99a3c07",
+        size_bytes: 138_778,
+        base_url: None,
+    },
+    ModelFile {
+        name: "vocab.txt",
+        remote: "vocab.txt",
+        sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+        size_bytes: 93_939,
+        base_url: None,
+    },
+];
+
+/// The August 2025 export every release before 0.8.1 downloaded; digests
+/// verified against the HuggingFace repository (see decision 0001). Never
+/// downloaded now, only recognised on disk.
+const PARAKEET_V3_AUGUST_2025_FILES: &[ModelFile] = &[
     ModelFile {
         name: "encoder-model.int8.onnx",
         remote: "encoder-model.int8.onnx",
@@ -207,7 +256,9 @@ const CANARY_CAPABILITIES: &[Capability] =
 ///
 /// `nemo128.onnx` is `NeMo`'s 128-band filterbank, shared by every model in the
 /// family, and istupakov's Canary exports leave it out. The digest below is
-/// the same one `PARAKEET_V3_FILES` pins, because it is the same file.
+/// the one `PARAKEET_V3_AUGUST_2025_FILES` pins, because it is the same file:
+/// the preprocessor the Canary exports this app pins were made alongside, not
+/// the December re-export's.
 const NEMO_PREPROCESSOR_BASE_URL: &str =
     "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/96a516af41686ac16739edcdf3f3292d8cab5789";
 
@@ -272,6 +323,155 @@ const CANARY_180M_FLASH_FILES: &[ModelFile] = &[
     NEMO128_PREPROCESSOR,
 ];
 
+/// What Cohere Transcribe 2 Nano is offered for: the model card's fourteen,
+/// every one of which decoded a test clip (decision 0015).
+const COHERE_2_LANGUAGES: &[(&str, &str)] = &[
+    ("ar", "Arabic"),
+    ("de", "German"),
+    ("el", "Greek"),
+    ("en", "English"),
+    ("es", "Spanish"),
+    ("fr", "French"),
+    ("it", "Italian"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("nl", "Dutch"),
+    ("pl", "Polish"),
+    ("pt", "Portuguese"),
+    ("vi", "Vietnamese"),
+    ("zh", "Chinese"),
+];
+
+/// Cohere is the first model that both detects and can be pinned: the prompt
+/// takes a language or `<|unklang|>`, and the two measured the same.
+const COHERE_2_CAPABILITIES: &[Capability] = &[
+    Capability::LanguageDetection,
+    Capability::LanguageSelection,
+    Capability::Punctuation,
+];
+
+/// The external data files are named inside the graphs, which is why the
+/// local names keep the export's own.
+const COHERE_2_NANO_FILES: &[ModelFile] = &[
+    ModelFile {
+        name: "encoder_model_q4.onnx",
+        remote: "onnx/encoder_model_q4.onnx",
+        sha256: "785079b9d128be0c60875457f9d532d54a3877f9872a508618951c5806341030",
+        size_bytes: 963_817,
+        base_url: None,
+    },
+    ModelFile {
+        name: "encoder_model_q4.onnx_data",
+        remote: "onnx/encoder_model_q4.onnx_data",
+        sha256: "455bd3e0856f847048a851f46bdbd1ae1b4e270ba2b1f0e9268bfc94a5e4cfaa",
+        size_bytes: 423_022_036,
+        base_url: None,
+    },
+    ModelFile {
+        name: "decoder_model_merged_q4.onnx",
+        remote: "onnx/decoder_model_merged_q4.onnx",
+        sha256: "4cfefda868de8c21a6dc61f1b02866fa9a6a2a6adc665f3fa2ed7d7d4aae2a87",
+        size_bytes: 231_730,
+        base_url: None,
+    },
+    ModelFile {
+        name: "decoder_model_merged_q4.onnx_data",
+        remote: "onnx/decoder_model_merged_q4.onnx_data",
+        sha256: "f16753ba8f7be5743b85430768d2f956aee6cf88bd16ca858e2234488a385a67",
+        size_bytes: 119_590_912,
+        base_url: None,
+    },
+    ModelFile {
+        name: "tokenizer.json",
+        remote: "tokenizer.json",
+        sha256: "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5",
+        size_bytes: 1_816_684,
+        base_url: None,
+    },
+];
+
+/// What Nemotron 3.5 ASR is offered for (decision 0015).
+///
+/// NVIDIA lists 32 locales as ready to use. This int4 export returned nothing
+/// at all for Turkish and Romanian, and more than a fifth of the words wrong
+/// in Swedish, Danish, Slovak, Ukrainian, Greek, Croatian, Norwegian,
+/// Lithuanian, Slovenian, Arabic and Bulgarian. What is left is what worked.
+const NEMOTRON_LANGUAGES: &[(&str, &str)] = &[
+    ("cs", "Czech"),
+    ("de", "German"),
+    ("en", "English"),
+    ("es", "Spanish"),
+    ("fi", "Finnish"),
+    ("fr", "French"),
+    ("hi", "Hindi"),
+    ("hu", "Hungarian"),
+    ("it", "Italian"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("nl", "Dutch"),
+    ("pl", "Polish"),
+    ("pt", "Portuguese"),
+    ("ru", "Russian"),
+    ("vi", "Vietnamese"),
+    ("zh", "Chinese"),
+];
+
+/// Pinned, like Canary. The model can detect, but detection measured 12% of
+/// words wrong against 7% pinned, and turned the start of Polish into Cyrillic.
+const NEMOTRON_CAPABILITIES: &[Capability] = CANARY_CAPABILITIES;
+
+const NEMOTRON_FILES: &[ModelFile] = &[
+    ModelFile {
+        name: "encoder.onnx",
+        remote: "encoder.onnx",
+        sha256: "0b05217594ec0bda442e43a90a298ac2471a3bdcea9b169de34214e61a730e17",
+        size_bytes: 2_677_548,
+        base_url: None,
+    },
+    ModelFile {
+        name: "encoder.onnx.data",
+        remote: "encoder.onnx.data",
+        sha256: "2f27295855aeb99ab1f8cd2254418d9ad7a087ea8dbe85f5596b4d887ea7d630",
+        size_bytes: 690_089_984,
+        base_url: None,
+    },
+    ModelFile {
+        name: "decoder.onnx",
+        remote: "decoder.onnx",
+        sha256: "6a9f608dcbab71ebd81ffa4c198e82a5b6bb10f1c1830a94c752c5f543454df3",
+        size_bytes: 4_696,
+        base_url: None,
+    },
+    ModelFile {
+        name: "decoder.onnx.data",
+        remote: "decoder.onnx.data",
+        sha256: "e5fd55cbeeb268f9d383e2ee72735b9fbbb13aea4bc7cd38cb73b8e16f1366c7",
+        size_bytes: 59_785_216,
+        base_url: None,
+    },
+    ModelFile {
+        name: "joint.onnx",
+        remote: "joint.onnx",
+        sha256: "e2c7d2fa40a243bf82eaca36c15698c52129de9361d2875d7f223f67fcd9482d",
+        size_bytes: 2_136,
+        base_url: None,
+    },
+    ModelFile {
+        name: "joint.onnx.data",
+        remote: "joint.onnx.data",
+        sha256: "2e0fb1c060f3777a1a76e78d5589dd54f01505a06dffbd2588e315508b402c12",
+        size_bytes: 37_830_656,
+        base_url: None,
+    },
+    ModelFile {
+        name: "vocab.txt",
+        remote: "vocab.txt",
+        sha256: "ca88922ac5a92c911b79985b69634d7a4c2ef604d61b71bbe2982210dd77cd43",
+        size_bytes: 64_024,
+        base_url: None,
+    },
+];
+
 /// The refinement model (decision 0012, replacing 0005's Qwen2.5).
 ///
 /// Digests computed from the files the measurements in that decision were taken
@@ -318,10 +518,25 @@ pub const AVAILABLE_MODELS: &[ModelDescriptor] = &[ModelDescriptor {
     description: "Fast and accurate, with automatic language detection and punctuation.",
     kind: ModelKind::Speech,
     engine: EngineKind::Parakeet,
-    base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/96a516af41686ac16739edcdf3f3292d8cab5789",
+    base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/12905fe4f1766394867ef901b8ef4673a1f4fe2b",
     files: PARAKEET_V3_FILES,
+    earlier: &[PARAKEET_V3_AUGUST_2025_FILES],
+    update_note: "a re-quantised export that got fewer words wrong in our tests, 4.0% against 5.7%.",
     languages: EUROPEAN_25_LANGUAGES,
     capabilities: PARAKEET_V3_CAPABILITIES,
+}, ModelDescriptor {
+    id: "cohere-transcribe-2-nano",
+    name: "Cohere Transcribe 2 Nano",
+    version: "2",
+    description: "The most accurate in our tests, and it works out the language itself. Fourteen languages, including Polish, Japanese and Chinese.",
+    kind: ModelKind::Speech,
+    engine: EngineKind::Cohere,
+    base_url: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX/resolve/772ddbc4c50b683b944afd58dc48e1bbc9040797",
+    files: COHERE_2_NANO_FILES,
+    earlier: &[],
+    update_note: "",
+    languages: COHERE_2_LANGUAGES,
+    capabilities: COHERE_2_CAPABILITIES,
 }, ModelDescriptor {
     id: "canary-1b-v2",
     name: "NVIDIA Canary 1B v2",
@@ -331,6 +546,8 @@ pub const AVAILABLE_MODELS: &[ModelDescriptor] = &[ModelDescriptor {
     engine: EngineKind::Canary,
     base_url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/7a5091cce4a32c051058999c6316c2376f81bd08",
     files: CANARY_1B_V2_FILES,
+    earlier: &[],
+    update_note: "",
     languages: EUROPEAN_25_LANGUAGES,
     capabilities: CANARY_CAPABILITIES,
 }, ModelDescriptor {
@@ -342,8 +559,23 @@ pub const AVAILABLE_MODELS: &[ModelDescriptor] = &[ModelDescriptor {
     engine: EngineKind::Canary,
     base_url: "https://huggingface.co/istupakov/canary-180m-flash-onnx/resolve/e720c42e46dbcc81e368874252ae18b9db930303",
     files: CANARY_180M_FLASH_FILES,
+    earlier: &[],
+    update_note: "",
     languages: CANARY_FLASH_LANGUAGES,
     capabilities: CANARY_CAPABILITIES,
+}, ModelDescriptor {
+    id: "nemotron-3.5-asr-streaming",
+    name: "NVIDIA Nemotron 3.5 ASR",
+    version: "3.5",
+    description: "Seventeen languages, including Czech, Russian and Hindi. Slower, and less accurate than Parakeet or Cohere in our tests. You choose the language rather than it guessing.",
+    kind: ModelKind::Speech,
+    engine: EngineKind::Nemotron,
+    base_url: "https://huggingface.co/onnx-community/nemotron-3.5-asr-streaming-0.6b-onnx-int4/resolve/8364d9e2dd9da23789b480bdbba9e423717e42ee",
+    files: NEMOTRON_FILES,
+    earlier: &[],
+    update_note: "",
+    languages: NEMOTRON_LANGUAGES,
+    capabilities: NEMOTRON_CAPABILITIES,
 }, ModelDescriptor {
     // "S1-mini" by "Superwhisper", with that exact capitalisation: the licence
     // requires the model keep its name wherever it is used, so this string and
@@ -356,6 +588,8 @@ pub const AVAILABLE_MODELS: &[ModelDescriptor] = &[ModelDescriptor {
     engine: EngineKind::RefinerOnnx,
     base_url: "https://huggingface.co/onnx-community/s1-mini-ONNX/resolve/545466fa40a4c79f4063cf5359df037dee8f2c8d",
     files: S1_MINI_FILES,
+    earlier: &[],
+    update_note: "",
     languages: NO_LANGUAGES,
     capabilities: NO_CAPABILITIES,
 }];
@@ -442,6 +676,22 @@ pub struct ModelInfo {
     pub installed: bool,
     /// Bytes already on disk, so an interrupted download can be described.
     pub bytes_on_disk: u64,
+    /// Installed from an earlier set of files, with a newer one to fetch.
+    pub update_available: bool,
+    /// What fetching it would download: the files that changed, not the
+    /// ones the update can carry over.
+    pub update_bytes: u64,
+    /// What the update improves, for Settings to say beside the button.
+    pub update_note: String,
+}
+
+/// Which set of a model's files is on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Revision {
+    /// The files the descriptor pins now.
+    Current,
+    /// One of its `earlier` sets: usable, with an update to offer.
+    Earlier,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -515,16 +765,106 @@ impl ModelStore {
         self.root.join(id)
     }
 
-    /// A model counts as installed only when every file is present at exactly
-    /// the expected size. Size is a cheap proxy checked on every launch; the
-    /// digest is verified at download time.
+    /// Where an update is downloaded, beside the copy in use rather than over
+    /// it, so the model keeps working until the whole new set has arrived
+    /// and been verified. A name no descriptor has, so a launch that finds
+    /// one left behind reclaims it.
+    #[must_use]
+    pub fn staging_dir_for(&self, id: &str) -> PathBuf {
+        self.root.join(format!("{id}.update"))
+    }
+
+    /// Where the copy being replaced waits while an update is swapped in.
+    fn previous_dir_for(&self, id: &str) -> PathBuf {
+        self.root.join(format!("{id}.previous"))
+    }
+
+    /// Which set of files is on disk, if a whole one is. Every file must be
+    /// present at exactly the expected size. Size is a cheap proxy checked on
+    /// every launch; the digest is verified at download time.
+    #[must_use]
+    pub fn installed_revision(&self, descriptor: &ModelDescriptor) -> Option<Revision> {
+        let dir = self.dir_for(descriptor.id);
+        let complete = |files: &[ModelFile]| {
+            files
+                .iter()
+                .all(|f| std::fs::metadata(dir.join(f.name)).is_ok_and(|m| m.len() == f.size_bytes))
+        };
+        if complete(descriptor.files) {
+            Some(Revision::Current)
+        } else if descriptor.earlier.iter().any(|set| complete(set)) {
+            Some(Revision::Earlier)
+        } else {
+            None
+        }
+    }
+
+    /// Usable now, whichever set of its files it is.
     #[must_use]
     pub fn is_installed(&self, descriptor: &ModelDescriptor) -> bool {
-        let dir = self.dir_for(descriptor.id);
+        self.installed_revision(descriptor).is_some()
+    }
+
+    /// Whether `file` is one an update can copy from the installed set
+    /// instead of fetching: unchanged between the sets, by digest, and
+    /// present at its size.
+    #[must_use]
+    pub fn carries_over(&self, descriptor: &ModelDescriptor, file: &ModelFile) -> bool {
+        let unchanged = descriptor
+            .earlier
+            .iter()
+            .flat_map(|set| set.iter())
+            .any(|old| old.name == file.name && old.sha256 == file.sha256);
+        unchanged
+            && std::fs::metadata(self.dir_for(descriptor.id).join(file.name))
+                .is_ok_and(|m| m.len() == file.size_bytes)
+    }
+
+    /// Bytes an update would download.
+    #[must_use]
+    pub fn update_bytes(&self, descriptor: &ModelDescriptor) -> u64 {
         descriptor
             .files
             .iter()
-            .all(|f| std::fs::metadata(dir.join(f.name)).is_ok_and(|m| m.len() == f.size_bytes))
+            .filter(|f| !self.carries_over(descriptor, f))
+            .map(|f| f.size_bytes)
+            .fold(0, u64::saturating_add)
+    }
+
+    /// Move a fully downloaded update into place.
+    ///
+    /// The copy in use is moved aside first and deleted last, and a failure
+    /// in between puts it back, so this leaves either the old set or the new
+    /// one and never a mixture. The caller unloads the model first: Windows
+    /// will not move a directory holding a file that is open.
+    ///
+    /// # Errors
+    ///
+    /// [`ModelError::Io`] when either move fails.
+    pub fn promote_staged(&self, descriptor: &ModelDescriptor) -> Result<(), ModelError> {
+        let live = self.dir_for(descriptor.id);
+        let staged = self.staging_dir_for(descriptor.id);
+        let previous = self.previous_dir_for(descriptor.id);
+
+        if previous.exists() {
+            std::fs::remove_dir_all(&previous).map_err(|e| ModelError::Io(e.to_string()))?;
+        }
+        if live.exists() {
+            std::fs::rename(&live, &previous).map_err(|e| ModelError::Io(e.to_string()))?;
+        }
+        if let Err(e) = std::fs::rename(&staged, &live) {
+            if previous.exists() {
+                let _ = std::fs::rename(&previous, &live);
+            }
+            return Err(ModelError::Io(e.to_string()));
+        }
+        if let Err(e) = std::fs::remove_dir_all(&previous) {
+            // Harmless where it is: no descriptor claims the name, so the
+            // next launch reclaims it.
+            tracing::warn!(event = "model_previous_kept", model_id = descriptor.id, error = %e);
+        }
+        tracing::info!(event = "model_updated", model_id = descriptor.id);
+        Ok(())
     }
 
     #[must_use]
@@ -550,6 +890,9 @@ impl ModelStore {
             capabilities: descriptor.capabilities.to_vec(),
             installed: self.is_installed(descriptor),
             bytes_on_disk: self.bytes_on_disk(descriptor),
+            update_available: self.installed_revision(descriptor) == Some(Revision::Earlier),
+            update_bytes: self.update_bytes(descriptor),
+            update_note: descriptor.update_note.to_string(),
         }
     }
 
@@ -568,7 +911,9 @@ impl ModelStore {
     ///
     /// Only ever deletes whole directories under the models root, and only ones
     /// no descriptor claims. Model files are a cache of something
-    /// re-downloadable, never user data.
+    /// re-downloadable, never user data. That includes an update interrupted
+    /// by quitting, whose staging directory is named for no descriptor: it
+    /// starts again rather than lingering at half a gigabyte for good.
     pub fn remove_retired(&self) -> u64 {
         let Ok(entries) = std::fs::read_dir(&self.root) else {
             return 0;
@@ -609,6 +954,12 @@ impl ModelStore {
     ///
     /// [`ModelError::Io`] when the directory exists but cannot be deleted.
     pub fn remove(&self, id: &str) -> Result<(), ModelError> {
+        // A half-fetched update goes with the model it was for.
+        for dir in [self.staging_dir_for(id), self.previous_dir_for(id)] {
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).map_err(|e| ModelError::Io(e.to_string()))?;
+            }
+        }
         let dir = self.dir_for(id);
         if !dir.exists() {
             return Ok(());
@@ -720,17 +1071,17 @@ mod tests {
     }
 
     #[test]
-    fn canary_borrows_the_preprocessor_from_the_parakeet_repository() {
+    fn canary_borrows_the_preprocessor_its_export_was_made_alongside() {
         // istupakov's Canary exports leave `nemo128.onnx` out, so the file is
         // fetched from elsewhere — and it must be the *same* file, or the mel
         // features feeding the encoder are not the ones it was exported for.
+        // That is the August 2025 Parakeet export's, not the December one's.
         let borrowed = canary()
             .files
             .iter()
             .find(|f| f.name == "nemo128.onnx")
             .expect("canary needs a preprocessor");
-        let original = parakeet()
-            .files
+        let original = parakeet().earlier[0]
             .iter()
             .find(|f| f.name == "nemo128.onnx")
             .unwrap();
@@ -738,7 +1089,9 @@ mod tests {
         assert_eq!(borrowed.sha256, original.sha256);
         assert_eq!(borrowed.size_bytes, original.size_bytes);
         assert!(borrowed.base_url.is_some(), "would resolve against canary's repo");
-        assert_eq!(borrowed.url(canary().base_url), original.url(parakeet().base_url));
+        assert!(borrowed
+            .url(canary().base_url)
+            .contains("parakeet-tdt-0.6b-v3-onnx/resolve/96a516af41686ac16739edcdf3f3292d8cab5789"));
     }
 
     #[test]
@@ -853,7 +1206,7 @@ mod tests {
 
     #[test]
     fn total_size_is_the_sum_of_the_files() {
-        assert_eq!(parakeet().total_bytes(), 670_619_706);
+        assert_eq!(parakeet().total_bytes(), 666_664_971);
         assert_eq!(canary().total_bytes(), 1_029_466_298);
         assert_eq!(flash().total_bytes(), 213_424_426);
     }
@@ -887,6 +1240,121 @@ mod tests {
         for f in parakeet().files {
             std::fs::write(model_dir.join(f.name), vec![0u8; f.size_bytes as usize]).unwrap();
         }
+        assert!(store.is_installed(parakeet()));
+    }
+
+    /// Lay a set of files down at their sizes without writing 600 MB: a
+    /// sparse file of the right length is all `installed_revision` reads.
+    fn lay_down(dir: &Path, files: &[ModelFile]) {
+        std::fs::create_dir_all(dir).unwrap();
+        for f in files {
+            std::fs::File::create(dir.join(f.name))
+                .unwrap()
+                .set_len(f.size_bytes)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_copy_from_an_earlier_release_still_counts_as_installed_and_offers_an_update() {
+        // The day the pinned files change, every existing copy would
+        // otherwise stop counting as installed and the app would have no
+        // model until it downloaded one again.
+        let store = ModelStore::new(&temp_dir("earlier-set"));
+        lay_down(&store.dir_for(parakeet().id), parakeet().earlier[0]);
+
+        assert_eq!(store.installed_revision(parakeet()), Some(Revision::Earlier));
+        assert!(store.is_installed(parakeet()));
+        let info = store.info(parakeet());
+        assert!(info.installed);
+        assert!(info.update_available);
+        assert!(!info.update_note.is_empty());
+    }
+
+    #[test]
+    fn the_current_set_offers_no_update() {
+        let store = ModelStore::new(&temp_dir("current-set"));
+        lay_down(&store.dir_for(parakeet().id), parakeet().files);
+        assert_eq!(store.installed_revision(parakeet()), Some(Revision::Current));
+        assert!(!store.info(parakeet()).update_available);
+    }
+
+    #[test]
+    fn an_update_fetches_only_the_files_that_changed() {
+        // Parakeet's vocabulary is byte-identical across the two exports.
+        let store = ModelStore::new(&temp_dir("update-bytes"));
+        lay_down(&store.dir_for(parakeet().id), parakeet().earlier[0]);
+        let vocab = parakeet().files.iter().find(|f| f.name == "vocab.txt").unwrap();
+        assert!(store.carries_over(parakeet(), vocab));
+        assert_eq!(
+            store.update_bytes(parakeet()),
+            parakeet().total_bytes() - vocab.size_bytes
+        );
+    }
+
+    #[test]
+    fn every_earlier_set_uses_the_names_the_engine_loads() {
+        // An engine opens files by name, so a set with other names could be
+        // recognised as installed and then fail to load.
+        for model in AVAILABLE_MODELS {
+            let mut current: Vec<&str> = model.files.iter().map(|f| f.name).collect();
+            current.sort_unstable();
+            for set in model.earlier {
+                let mut names: Vec<&str> = set.iter().map(|f| f.name).collect();
+                names.sort_unstable();
+                assert_eq!(names, current, "{}", model.id);
+            }
+            assert_eq!(model.earlier.is_empty(), model.update_note.is_empty(), "{}", model.id);
+        }
+    }
+
+    #[test]
+    fn promoting_an_update_swaps_the_sets_and_leaves_nothing_behind() {
+        let root = temp_dir("promote");
+        let store = ModelStore::new(&root);
+        lay_down(&store.dir_for(parakeet().id), parakeet().earlier[0]);
+        lay_down(&store.staging_dir_for(parakeet().id), parakeet().files);
+
+        store.promote_staged(parakeet()).unwrap();
+
+        assert_eq!(store.installed_revision(parakeet()), Some(Revision::Current));
+        let left: Vec<String> = std::fs::read_dir(root.join("models"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, [parakeet().id]);
+    }
+
+    #[test]
+    fn a_promotion_that_cannot_finish_leaves_the_old_set_in_place() {
+        // Nothing staged: the second move fails, and the first is undone.
+        let store = ModelStore::new(&temp_dir("promote-fails"));
+        lay_down(&store.dir_for(parakeet().id), parakeet().earlier[0]);
+
+        assert!(store.promote_staged(parakeet()).is_err());
+        assert_eq!(store.installed_revision(parakeet()), Some(Revision::Earlier));
+    }
+
+    #[test]
+    fn removing_a_model_takes_a_half_fetched_update_with_it() {
+        let store = ModelStore::new(&temp_dir("remove-staged"));
+        lay_down(&store.dir_for(parakeet().id), parakeet().earlier[0]);
+        lay_down(&store.staging_dir_for(parakeet().id), &parakeet().files[..1]);
+
+        store.remove(parakeet().id).unwrap();
+        assert!(!store.dir_for(parakeet().id).exists());
+        assert!(!store.staging_dir_for(parakeet().id).exists());
+    }
+
+    #[test]
+    fn an_update_interrupted_by_quitting_is_reclaimed_at_the_next_launch() {
+        let store = ModelStore::new(&temp_dir("staged-retired"));
+        lay_down(&store.dir_for(parakeet().id), parakeet().earlier[0]);
+        lay_down(&store.staging_dir_for(parakeet().id), &parakeet().files[..1]);
+
+        store.remove_retired();
+        assert!(!store.staging_dir_for(parakeet().id).exists());
         assert!(store.is_installed(parakeet()));
     }
 

@@ -234,6 +234,8 @@ fn build_recognizer(
     let engine = match descriptor.engine {
         models::EngineKind::Parakeet => asr::onnx::OnnxEngine::Parakeet,
         models::EngineKind::Canary => asr::onnx::OnnxEngine::Canary,
+        models::EngineKind::Cohere => asr::onnx::OnnxEngine::Cohere,
+        models::EngineKind::Nemotron => asr::onnx::OnnxEngine::Nemotron,
         // A refinement model cannot transcribe. Unreachable through Settings,
         // which only offers `ModelKind::Speech` here, but returning nothing
         // beats a hand-edited settings.json taking the app down.
@@ -262,7 +264,10 @@ fn build_refiner(
             descriptor.id,
             model_dir,
         ))),
-        models::EngineKind::Parakeet | models::EngineKind::Canary => None,
+        models::EngineKind::Parakeet
+        | models::EngineKind::Canary
+        | models::EngineKind::Cohere
+        | models::EngineKind::Nemotron => None,
     }
 }
 
@@ -412,6 +417,66 @@ pub fn sync_refiner(app: &AppHandle) {
 
     if let Err(e) = spawned {
         tracing::error!(error = %e, "could not start the refiner loading thread");
+    }
+}
+
+/// Move a downloaded update into place, with the model it replaces unloaded.
+///
+/// Called on the download thread once every new file is verified. The swap
+/// happens under the lock of whichever slot holds the model: transcription
+/// holds the recogniser's for its whole run, so a dictation already going
+/// finishes on the old files, and none can start against a directory that is
+/// half moved. Unloading first is not only tidiness: Windows will not move a
+/// directory holding a file that is open. Whatever was unloaded comes back
+/// through [`load_installed_model`] and [`sync_refiner`], which the caller
+/// runs next exactly as it does after any download.
+///
+/// # Errors
+///
+/// [`models::ModelError::Io`] when the files cannot be moved, in which case
+/// the earlier set is still in place and still loads.
+pub fn finish_model_update(
+    app: &AppHandle,
+    descriptor: &models::ModelDescriptor,
+) -> Result<(), models::ModelError> {
+    fn lock_failed<T>(_: T) -> models::ModelError {
+        models::ModelError::Io("a model slot's lock was poisoned".into())
+    }
+    let ctx = app.state::<AppContext>();
+
+    match descriptor.kind {
+        models::ModelKind::Speech => {
+            let mut guard = ctx.recognizer.lock().map_err(lock_failed)?;
+            let unloaded = if guard.as_ref().is_some_and(|r| r.model_id() == descriptor.id) {
+                if let Some(recognizer) = guard.as_mut() {
+                    recognizer.unload();
+                }
+                *guard = None;
+                true
+            } else {
+                false
+            };
+            let result = ctx.models.promote_staged(descriptor);
+            drop(guard);
+            if unloaded {
+                // Honest about the gap, as a change of model is: dictation
+                // waits for the reload `load_installed_model` is about to do.
+                set_app_state(app, AppState::Uninitialized);
+            }
+            result
+        }
+        models::ModelKind::Refiner => {
+            let mut guard = ctx.refiner.lock().map_err(lock_failed)?;
+            if guard.as_ref().is_some_and(|r| r.model_id() == descriptor.id) {
+                if let Some(refiner) = guard.as_mut() {
+                    refiner.unload();
+                }
+                *guard = None;
+            }
+            let result = ctx.models.promote_staged(descriptor);
+            drop(guard);
+            result
+        }
     }
 }
 

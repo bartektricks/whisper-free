@@ -13,7 +13,18 @@ use std::sync::Arc;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::{ModelDescriptor, ModelError, ModelFile, ModelStore};
+use super::{ModelDescriptor, ModelError, ModelFile, ModelStore, Revision};
+
+/// Where a finished download landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Installed {
+    /// In the model's own directory, ready to load.
+    InPlace,
+    /// Beside an earlier set that is still in use. It becomes the model once
+    /// [`ModelStore::promote_staged`] moves it into place, which the caller
+    /// does with the model unloaded.
+    Staged,
+}
 
 /// Progress across a whole model, not just the current file — that is what a
 /// progress bar needs.
@@ -95,6 +106,12 @@ fn hex(bytes: &[u8]) -> String {
 ///
 /// `on_progress` is called as bytes arrive, with totals across the whole model.
 ///
+/// When an earlier set of the model's files is installed, this is an update,
+/// and it is staged beside that set rather than written over it: the copy in
+/// use keeps working until every new file has arrived and been verified, and
+/// a cancelled or failed update leaves it exactly as it was. Files the two
+/// sets share are copied across rather than fetched again.
+///
 /// # Errors
 ///
 /// [`ModelError::Download`] when a transfer fails, [`ModelError::Checksum`]
@@ -105,8 +122,13 @@ pub fn install(
     descriptor: &ModelDescriptor,
     cancel: &CancelFlag,
     mut on_progress: impl FnMut(DownloadProgress),
-) -> Result<(), ModelError> {
-    let dir = store.dir_for(descriptor.id);
+) -> Result<Installed, ModelError> {
+    let updating = store.installed_revision(descriptor) == Some(Revision::Earlier);
+    let dir = if updating {
+        store.staging_dir_for(descriptor.id)
+    } else {
+        store.dir_for(descriptor.id)
+    };
     std::fs::create_dir_all(&dir).map_err(|e| ModelError::Io(e.to_string()))?;
 
     let total_bytes = descriptor.total_bytes();
@@ -134,6 +156,15 @@ pub fn install(
             continue;
         }
 
+        if updating && store.carries_over(descriptor, file) {
+            let part = target.with_extension("part");
+            std::fs::copy(store.dir_for(descriptor.id).join(file.name), &part)
+                .and_then(|_| std::fs::rename(&part, &target))
+                .map_err(|e| ModelError::Io(e.to_string()))?;
+            completed_bytes = completed_bytes.saturating_add(file.size_bytes);
+            continue;
+        }
+
         // Per file, not per model: Canary's preprocessor comes from a
         // different repository to the rest of it.
         let url = file.url(descriptor.base_url);
@@ -150,8 +181,12 @@ pub fn install(
         completed_bytes = completed_bytes.saturating_add(file.size_bytes);
     }
 
-    tracing::info!(event = "model_download_completed", model_id = descriptor.id);
-    Ok(())
+    tracing::info!(event = "model_download_completed", model_id = descriptor.id, staged = updating);
+    Ok(if updating {
+        Installed::Staged
+    } else {
+        Installed::InPlace
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

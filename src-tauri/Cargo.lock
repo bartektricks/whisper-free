@@ -6234,7 +6234,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "whisper-free"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "block2",
  "core-foundation",
@@ -6248,6 +6248,7 @@ dependencies = [
  "objc2-foundation",
  "ort",
  "rubato",
+ "rustfft",
  "serde",
  "serde_json",
  "sha2 0.11.0",

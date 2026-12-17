@@ -240,8 +240,11 @@ real-time callback must never wait on a resampler.
 **Four load-bearing boundaries** (keep them intact):
 
 - `asr/` — outside this module the app only knows `audio -> transcription` via the
-  `SpeechRecognizer` trait. `asr/onnx.rs` is the only file that may name `transcribe-rs`,
-  ONNX, quantisation, or chunk sizes; `OnnxRecognizer` holds a `Box<dyn SpeechModel>` and
+  `SpeechRecognizer` trait. `asr/onnx/` is the only module that may name `transcribe-rs`,
+  `ort`, `tokenizers`, `rustfft`, ONNX, quantisation, or chunk sizes. Cohere and Nemotron
+  have no `transcribe-rs` engine, so `asr/onnx/{cohere,nemotron}.rs` implement its
+  `SpeechModel` trait themselves over `ort`, on the log-mel front end in
+  `asr/onnx/features.rs`. `OnnxRecognizer` holds a `Box<dyn SpeechModel>` and
   dispatches on `OnnxEngine`, so another model in a family already supported is a
   `ModelDescriptor` and nothing else. A new *family* is one `OnnxEngine` variant, one
   `EngineKind` variant, and one arm in `build_recognizer` (`lib.rs`). A recogniser
@@ -249,9 +252,9 @@ real-time callback must never wait on a resampler.
   provided by the trait on top of `asr/stream.rs`, so **`transcribe` is a stream fed
   everything at once** and the live path and the fallback cannot drift apart. Where a
   recording is cut is `asr/segment.rs`, pure and causal; how long a piece may be is the
-  engine's (`SplitPolicy` in `onnx.rs`), tuned on Canary 1B v2 and inherited by Parakeet.
-  See `docs/decisions/0008-a-second-speech-model-and-language-choice.md` and
-  `0014-decoding-while-recording.md`.
+  engine's (`SplitPolicy` in `asr/onnx/mod.rs`), tuned on Canary 1B v2 and inherited by
+  the others. See `docs/decisions/0008-a-second-speech-model-and-language-choice.md`,
+  `0014-decoding-while-recording.md` and `0015-two-more-speech-models-and-model-updates.md`.
 - `refine/` — outside this module the app only knows `text -> text`, via the
   `TextRefiner` trait. `refine/onnx.rs` is the only file that may name `ort`,
   `tokenizers`, a KV cache, or a graph input name. `refine/guard.rs` and
@@ -281,9 +284,17 @@ real-time callback must never wait on a resampler.
 **Models (`models/`)** are static `ModelDescriptor`s with per-file pinned SHA-256; nothing
 is bundled and nothing downloads without the user asking. Digests can be read from
 HuggingFace's tree API without downloading — the LFS `oid` is the SHA-256 — but a file not
-stored in LFS (`vocab.txt`) has to be fetched and hashed. `ModelFile.base_url` overrides
-the descriptor's for one file: Canary needs Parakeet's `nemo128.onnx` preprocessor and its
-own repository does not ship one. `download_model` returns
+stored in LFS (`vocab.txt`) has to be fetched and hashed. **Every URL names a commit,
+never a branch**: istupakov re-exported his repositories on 16 December 2026 and every
+download pinned to `main` failed its digest check from that day. `ModelFile.base_url`
+overrides the descriptor's for one file: Canary needs Parakeet's August 2025
+`nemo128.onnx` preprocessor and its own repository does not ship one. A descriptor's
+`earlier` lists file sets a past release downloaded that still load: `installed_revision`
+counts one as installed and Settings offers an Update, which is the same `download_model`
+call. It stages into `models/{id}.update/`, copies across unchanged files, and only once
+all are verified does `finish_model_update` unload the model and `promote_staged` swap the
+directories, so a failed or cancelled update leaves the old set working. An export whose
+graph interface changed is a new engine, never an update (decision 0015). `download_model` returns
 immediately and the worker thread emits `model_download_progress` /
 `model_download_completed` / `model_download_failed`, then reloads the recogniser.
 `load_installed_model` is that reload and is also what a change of `settings.model_id`
@@ -359,7 +370,7 @@ denied in it. `src/overlay/` must not import `app.css`: it paints `body` opaque.
   decode may be handed more than 18 s of audio (`SplitPolicy::max_piece`, enforced by the
   forced cut in `asr/segment.rs` and tested there). Both come from a measured failure
   mode; see `docs/decisions/0001-parakeet-inference-runtime.md` before touching the
-  policies in `asr/onnx.rs`. That ADR also documents why the execution provider is
+  policies in `asr/onnx/mod.rs`. That ADR also documents why the execution provider is
   CPU and not CoreML (2.9× slower, 4.5× the memory on this int8 graph).
 - **A refinement never costs the user their words.** `refine/guard.rs` judges every
   proposal against the raw transcription and rejects anything that strays. There are two
@@ -377,8 +388,8 @@ denied in it. `src/overlay/` must not import `app.css`: it paints `body` opaque.
   "CuberNet's". Neither rule bounds whether a change is *right*, which is why the stage is
   opt-in and the dictionary still runs after it. Never make refinement able to fail a
   dictation.
-- **Parakeet detects a language and cannot be pinned; Canary is pinned and cannot
-  detect.** Hence two separate `Capability` values, and `check_language_request` refuses a
+- **Parakeet detects a language and cannot be pinned; Canary and Nemotron are pinned and
+  do not detect; Cohere does both.** Hence two separate `Capability` values, and `check_language_request` refuses a
   mismatch up front rather than silently ignoring it. Because one `settings.language`
   serves both, `models::normalise_language` maps a selection onto the nearest thing the
   chosen model can honour, and `update_settings` runs it on every save — it is pure, a

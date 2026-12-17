@@ -22,9 +22,10 @@
   const installed = $derived(chosen?.installed ?? false);
 
   /**
-   * The two halves of choosing a language, and no model has both: Parakeet
-   * works it out and refuses to be told, Canary is told and cannot work it out.
-   * Picking a Canary model therefore *requires* an answer here, and getting it
+   * The two halves of choosing a language: Parakeet works it out and refuses
+   * to be told, Canary and Nemotron are told and cannot (or, for Nemotron,
+   * should not) work it out, and Cohere does either. Picking a model that
+   * cannot detect therefore *requires* an answer here, and getting it
    * wrong is not an error the user would see: Canary handed the wrong source
    * language translates into it, fluently. Hence the warning below rather than
    * a silently sensible default.
