@@ -77,7 +77,7 @@ impl LogMel {
         let mut buffer = vec![Complex32::new(0.0, 0.0); N_FFT];
         let mut power = vec![0.0_f32; BINS];
 
-        for (frame, out) in features.chunks_exact_mut(MEL_BANDS).enumerate() {
+        for (frame, out) in features.as_chunks_mut::<MEL_BANDS>().0.iter_mut().enumerate() {
             let start = frame.saturating_mul(HOP);
             let Some(slice) = padded.get(start..start.saturating_add(N_FFT)) else {
                 break;
@@ -89,7 +89,7 @@ impl LogMel {
             for (p, c) in power.iter_mut().zip(&buffer) {
                 *p = c.re.mul_add(c.re, c.im * c.im);
             }
-            for (value, row) in out.iter_mut().zip(self.filters.chunks_exact(BINS)) {
+            for (value, row) in out.iter_mut().zip(self.filters.as_chunks::<BINS>().0) {
                 let energy: f32 = row.iter().zip(&power).map(|(f, p)| f * p).sum();
                 *value = (energy + LOG_GUARD).ln();
             }
@@ -146,7 +146,7 @@ fn slaney_filters() -> Vec<f32> {
         .collect();
 
     let mut filters = vec![0.0_f32; MEL_BANDS * BINS];
-    for (band, row) in filters.chunks_exact_mut(BINS).enumerate() {
+    for (band, row) in filters.as_chunks_mut::<BINS>().0.iter_mut().enumerate() {
         let Some(&[left, centre, right]) = points.get(band..).and_then(|p| p.first_chunk::<3>())
         else {
             continue;
@@ -207,7 +207,7 @@ fn normalise_per_band(features: &mut [f32], frames: usize) {
     }
     let count = real(frames);
     let mut mean = [0.0_f64; MEL_BANDS];
-    for row in features.chunks_exact(MEL_BANDS) {
+    for row in features.as_chunks::<MEL_BANDS>().0 {
         for (m, &v) in mean.iter_mut().zip(row) {
             *m += f64::from(v);
         }
@@ -216,14 +216,14 @@ fn normalise_per_band(features: &mut [f32], frames: usize) {
         *m /= count;
     }
     let mut variance = [0.0_f64; MEL_BANDS];
-    for row in features.chunks_exact(MEL_BANDS) {
+    for row in features.as_chunks::<MEL_BANDS>().0 {
         for ((s, &v), &m) in variance.iter_mut().zip(row).zip(&mean) {
             let d = f64::from(v) - m;
             *s = d.mul_add(d, *s);
         }
     }
     let dof = (count - 1.0).max(1.0);
-    for row in features.chunks_exact_mut(MEL_BANDS) {
+    for row in features.as_chunks_mut::<MEL_BANDS>().0 {
         for ((v, &m), &s) in row.iter_mut().zip(&mean).zip(&variance) {
             let deviation = (s / dof).sqrt() + f64::from(NORMALISE_EPSILON);
             *v = narrow((f64::from(*v) - m) / deviation);
@@ -264,8 +264,9 @@ mod tests {
         let mel = LogMel::new();
         let (values, frames) = mel.compute(&samples, Normalise::None);
         let middle = values
-            .chunks_exact(MEL_BANDS)
-            .nth(frames / 2)
+            .as_chunks::<MEL_BANDS>()
+            .0
+            .get(frames / 2)
             .expect("a middle frame");
         let loudest = middle
             .iter()
@@ -279,7 +280,7 @@ mod tests {
     #[test]
     fn every_filter_has_weight_and_none_is_negative() {
         let filters = slaney_filters();
-        for row in filters.chunks_exact(BINS) {
+        for row in filters.as_chunks::<BINS>().0 {
             assert!(row.iter().all(|w| *w >= 0.0));
             assert!(row.iter().any(|w| *w > 0.0));
         }
@@ -299,7 +300,9 @@ mod tests {
         let (values, frames) = mel.compute(&samples, Normalise::PerBand);
         for band in [0, 40, 127] {
             let column: Vec<f32> = values
-                .chunks_exact(MEL_BANDS)
+                .as_chunks::<MEL_BANDS>()
+                .0
+                .iter()
                 .filter_map(|row| row.get(band).copied())
                 .collect();
             let n = f32::from(u16::try_from(frames).unwrap());

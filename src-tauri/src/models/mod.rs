@@ -1243,8 +1243,25 @@ mod tests {
         assert!(store.is_installed(parakeet()));
     }
 
+    /// A test directory that goes when the test does. The sets laid down
+    /// below are sparse on APFS but not on NTFS, where each would otherwise
+    /// leave most of a gigabyte in the runner's temp directory.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            Self(temp_dir(name))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// Lay a set of files down at their sizes without writing 600 MB: a
-    /// sparse file of the right length is all `installed_revision` reads.
+    /// file of the right length is all `installed_revision` reads.
     fn lay_down(dir: &Path, files: &[ModelFile]) {
         std::fs::create_dir_all(dir).unwrap();
         for f in files {
@@ -1260,7 +1277,8 @@ mod tests {
         // The day the pinned files change, every existing copy would
         // otherwise stop counting as installed and the app would have no
         // model until it downloaded one again.
-        let store = ModelStore::new(&temp_dir("earlier-set"));
+        let scratch = Scratch::new("earlier-set");
+        let store = ModelStore::new(&scratch.0);
         lay_down(&store.dir_for(parakeet().id), parakeet().earlier[0]);
 
         assert_eq!(store.installed_revision(parakeet()), Some(Revision::Earlier));
@@ -1268,12 +1286,13 @@ mod tests {
         let info = store.info(parakeet());
         assert!(info.installed);
         assert!(info.update_available);
-        assert!(!info.update_note.is_empty());
+        assert_ne!(info.update_note, "");
     }
 
     #[test]
     fn the_current_set_offers_no_update() {
-        let store = ModelStore::new(&temp_dir("current-set"));
+        let scratch = Scratch::new("current-set");
+        let store = ModelStore::new(&scratch.0);
         lay_down(&store.dir_for(parakeet().id), parakeet().files);
         assert_eq!(store.installed_revision(parakeet()), Some(Revision::Current));
         assert!(!store.info(parakeet()).update_available);
@@ -1282,7 +1301,8 @@ mod tests {
     #[test]
     fn an_update_fetches_only_the_files_that_changed() {
         // Parakeet's vocabulary is byte-identical across the two exports.
-        let store = ModelStore::new(&temp_dir("update-bytes"));
+        let scratch = Scratch::new("update-bytes");
+        let store = ModelStore::new(&scratch.0);
         lay_down(&store.dir_for(parakeet().id), parakeet().earlier[0]);
         let vocab = parakeet().files.iter().find(|f| f.name == "vocab.txt").unwrap();
         assert!(store.carries_over(parakeet(), vocab));
@@ -1310,8 +1330,9 @@ mod tests {
 
     #[test]
     fn promoting_an_update_swaps_the_sets_and_leaves_nothing_behind() {
-        let root = temp_dir("promote");
-        let store = ModelStore::new(&root);
+        let scratch = Scratch::new("promote");
+        let root = &scratch.0;
+        let store = ModelStore::new(root);
         lay_down(&store.dir_for(parakeet().id), parakeet().earlier[0]);
         lay_down(&store.staging_dir_for(parakeet().id), parakeet().files);
 
@@ -1329,7 +1350,8 @@ mod tests {
     #[test]
     fn a_promotion_that_cannot_finish_leaves_the_old_set_in_place() {
         // Nothing staged: the second move fails, and the first is undone.
-        let store = ModelStore::new(&temp_dir("promote-fails"));
+        let scratch = Scratch::new("promote-fails");
+        let store = ModelStore::new(&scratch.0);
         lay_down(&store.dir_for(parakeet().id), parakeet().earlier[0]);
 
         assert!(store.promote_staged(parakeet()).is_err());
@@ -1338,7 +1360,8 @@ mod tests {
 
     #[test]
     fn removing_a_model_takes_a_half_fetched_update_with_it() {
-        let store = ModelStore::new(&temp_dir("remove-staged"));
+        let scratch = Scratch::new("remove-staged");
+        let store = ModelStore::new(&scratch.0);
         lay_down(&store.dir_for(parakeet().id), parakeet().earlier[0]);
         lay_down(&store.staging_dir_for(parakeet().id), &parakeet().files[..1]);
 
@@ -1349,7 +1372,8 @@ mod tests {
 
     #[test]
     fn an_update_interrupted_by_quitting_is_reclaimed_at_the_next_launch() {
-        let store = ModelStore::new(&temp_dir("staged-retired"));
+        let scratch = Scratch::new("staged-retired");
+        let store = ModelStore::new(&scratch.0);
         lay_down(&store.dir_for(parakeet().id), parakeet().earlier[0]);
         lay_down(&store.staging_dir_for(parakeet().id), &parakeet().files[..1]);
 
