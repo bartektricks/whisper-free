@@ -81,6 +81,12 @@ pub struct ModelDescriptor {
     pub kind: ModelKind,
     pub engine: EngineKind,
     /// Where the files are fetched from, joined with each file's `remote`.
+    ///
+    /// Always a commit, never a branch. The digests are pinned, so a URL that
+    /// follows `main` breaks every fresh download the day the publisher
+    /// re-exports: istupakov replaced all three speech models' INT8 files on
+    /// 16 December 2026, and every download then failed its digest check
+    /// after fetching the whole file.
     pub base_url: &'static str,
     pub files: &'static [ModelFile],
     /// (code, English name) pairs.
@@ -203,7 +209,7 @@ const CANARY_CAPABILITIES: &[Capability] =
 /// family, and istupakov's Canary exports leave it out. The digest below is
 /// the same one `PARAKEET_V3_FILES` pins, because it is the same file.
 const NEMO_PREPROCESSOR_BASE_URL: &str =
-    "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main";
+    "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/96a516af41686ac16739edcdf3f3292d8cab5789";
 
 const NEMO128_PREPROCESSOR: ModelFile = ModelFile {
     name: "nemo128.onnx",
@@ -312,7 +318,7 @@ pub const AVAILABLE_MODELS: &[ModelDescriptor] = &[ModelDescriptor {
     description: "Fast and accurate, with automatic language detection and punctuation.",
     kind: ModelKind::Speech,
     engine: EngineKind::Parakeet,
-    base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main",
+    base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/96a516af41686ac16739edcdf3f3292d8cab5789",
     files: PARAKEET_V3_FILES,
     languages: EUROPEAN_25_LANGUAGES,
     capabilities: PARAKEET_V3_CAPABILITIES,
@@ -323,7 +329,7 @@ pub const AVAILABLE_MODELS: &[ModelDescriptor] = &[ModelDescriptor {
     description: "More accurate than Parakeet, and slower. You choose the language rather than it guessing.",
     kind: ModelKind::Speech,
     engine: EngineKind::Canary,
-    base_url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/main",
+    base_url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/7a5091cce4a32c051058999c6316c2376f81bd08",
     files: CANARY_1B_V2_FILES,
     languages: EUROPEAN_25_LANGUAGES,
     capabilities: CANARY_CAPABILITIES,
@@ -334,7 +340,7 @@ pub const AVAILABLE_MODELS: &[ModelDescriptor] = &[ModelDescriptor {
     description: "A fifth the download and the quickest to run, for English, German or French.",
     kind: ModelKind::Speech,
     engine: EngineKind::Canary,
-    base_url: "https://huggingface.co/istupakov/canary-180m-flash-onnx/resolve/main",
+    base_url: "https://huggingface.co/istupakov/canary-180m-flash-onnx/resolve/e720c42e46dbcc81e368874252ae18b9db930303",
     files: CANARY_180M_FLASH_FILES,
     languages: CANARY_FLASH_LANGUAGES,
     capabilities: CANARY_CAPABILITIES,
@@ -348,7 +354,7 @@ pub const AVAILABLE_MODELS: &[ModelDescriptor] = &[ModelDescriptor {
     description: "Superwhisper's transcript cleaner. Drops fillers, fixes false starts, and writes out numbers and dates. English only.",
     kind: ModelKind::Refiner,
     engine: EngineKind::RefinerOnnx,
-    base_url: "https://huggingface.co/onnx-community/s1-mini-ONNX/resolve/main",
+    base_url: "https://huggingface.co/onnx-community/s1-mini-ONNX/resolve/545466fa40a4c79f4063cf5359df037dee8f2c8d",
     files: S1_MINI_FILES,
     languages: NO_LANGUAGES,
     capabilities: NO_CAPABILITIES,
@@ -825,6 +831,22 @@ mod tests {
                 assert_eq!(file.sha256.len(), 64, "{} has a malformed digest", file.name);
                 assert!(file.sha256.chars().all(|c| c.is_ascii_hexdigit()));
                 assert!(file.size_bytes > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn every_file_is_fetched_from_a_commit_rather_than_a_branch() {
+        for model in AVAILABLE_MODELS {
+            for file in model.files {
+                let url = file.url(model.base_url);
+                let revision = url
+                    .split("/resolve/")
+                    .nth(1)
+                    .and_then(|rest| rest.split('/').next())
+                    .unwrap_or_default();
+                assert_eq!(revision.len(), 40, "{url} does not name a commit");
+                assert!(revision.chars().all(|c| c.is_ascii_hexdigit()), "{url}");
             }
         }
     }
